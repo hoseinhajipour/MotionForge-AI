@@ -88,9 +88,7 @@ def agent_capabilities():
         },
         "available_models": {
             "library": "Clip retrieval with procedural fallback",
-            "gen25": "Local motion guide planning and contact refinement",
-            "guided": "Local Gen 2 model guided by motion clips",
-            "text": "Local Gen 2 text generation",
+            "gen3": "Local motion guide planning and contact refinement",
         },
         "player_controller_preset": [
             "Standing Idle", "Normal Walk", "Run Forward", "Jump Up",
@@ -105,7 +103,7 @@ def agent_capabilities():
 MAX_FBX_BYTES = 250 * 1024 * 1024
 LOCAL_MODEL_PATH = DATA_DIR / "local_model" / "motion_model.npz"
 GEN2_PATH = LOCAL_MODEL_PATH.with_name("gen2.npz")
-GEN25_PATH = LOCAL_MODEL_PATH.with_name("gen25.npz")
+GEN3_PATH = LOCAL_MODEL_PATH.with_name("gen3.npz")
 
 
 def _remove_animation_files(animation_ids: list[str]) -> None:
@@ -115,6 +113,13 @@ def _remove_animation_files(animation_ids: list[str]) -> None:
                 shutil.rmtree(path)
 
 
+def _dataset_path(value: str) -> str:
+    path = Path(value)
+    if path.parent.parent.name == "motion_datasets":
+        return str(DATA_DIR / "motion_datasets" / path.parent.name / path.name)
+    return value
+
+
 def _dataset_payload(records: list[MotionDatasetRecord]) -> list[dict]:
     return [
         {
@@ -122,7 +127,7 @@ def _dataset_payload(records: list[MotionDatasetRecord]) -> list[dict]:
             "source_name": record.source_name,
             "label": record.label,
             "description": record.description or "",
-            "motion_path": record.motion_path,
+            "motion_path": _dataset_path(record.motion_path),
             "frame_count": record.frame_count,
             "source_fps": record.source_fps,
             "created_at": record.created_at.isoformat(),
@@ -284,55 +289,32 @@ def local_training_status():
     db = SessionLocal()
     records = db.query(MotionDatasetRecord).order_by(MotionDatasetRecord.created_at.asc()).all()
     datasets = _dataset_payload(records)
-    state = db.query(TrainingStatusRecord).filter(TrainingStatusRecord.id == "local").first()
-    gen2 = db.get(TrainingStatusRecord,"gen2")
-    gen25 = db.get(TrainingStatusRecord,"gen25")
+    state = db.get(TrainingStatusRecord,"gen3")
     db.close()
     signature = dataset_signature(datasets)
-    model_ready = bool(
-        state
-        and state.status == "ready"
-        and state.trained_signature == signature
-        and LOCAL_MODEL_PATH.is_file()
-    )
-    status = state.status if state else "untrained"
-    if state and state.status == "ready" and not model_ready:
-        status = "stale"
     info = {"ready":False,"can_train":importlib.util.find_spec("torch") is not None}
-    if GEN2_PATH.is_file():
+    if GEN3_PATH.is_file():
         try:
-            with np.load(GEN2_PATH,allow_pickle=False) as net:
-                info.update(ready=str(net["signature"])==signature,train=int(net["train_count"]),
-                            validation=int(net["validation_count"]),epoch=int(net["best_epoch"]),
-                            metrics=json.loads(str(net["metrics"])))
-        except (ValueError, KeyError, OSError):
-            info["error"]="Cannot read Gen 2 model"
-    info25 = {"ready":False}
-    if GEN25_PATH.is_file():
-        try:
-            from backend.services.gen25 import SCHEMA
-            with np.load(GEN25_PATH,allow_pickle=False) as net:
-                info25.update(ready=bool(info["can_train"] and str(net["signature"])==signature and str(net["schema"])==SCHEMA),
+            from backend.services.gen3 import SCHEMA
+            with np.load(GEN3_PATH,allow_pickle=False) as net:
+                info.update(ready=bool(info["can_train"] and str(net["signature"])==signature and str(net["schema"])==SCHEMA),
                               epoch=int(net["best_epoch"]), metrics=json.loads(str(net["metrics"])))
         except (ValueError, KeyError, OSError):
-            info25["error"]="Cannot read Gen 2.5 model"
-    if gen25 and gen25.status in ("training","failed"):
-        status,state=gen25.status,gen25
-    if gen2 and gen2.status=="training":
-        status,state="training",gen2
-    if gen2 and gen2.status=="failed":
-        info["error"]=gen2.message
+            info["error"]="Cannot read Gen 3 model"
+    model_ready = info["ready"]
+    status = "ready" if model_ready else "untrained"
+    if state and state.status in ("training","failed"):
+        status = state.status
     return {
-        "gen2":info,
-        "gen25":info25,
+        "gen3":info,
         "status": status,
         "progress": float(state.progress) if state else 0.0,
-        "message": state.message if state else "Add local FBX motion files to create your personal model.",
+        "message": state.message if state else ("Gen 3 ready" if model_ready else "Train Gen 3 with local motion clips."),
         "dataset_count": len(datasets),
         "model_ready": model_ready,
-        "provider": "local-neural" if model_ready else ("local-library" if datasets else "procedural"),
+        "provider": "gen3" if model_ready else ("local-library" if datasets else "procedural"),
         "blender_available": find_blender() is not None,
-        "training_device": "CPU (local NumPy model)",
+        "training_device": info.get("metrics",{}).get("device","auto"),
     }
 
 
@@ -518,16 +500,16 @@ def delete_motion_dataset(dataset_id: str):
 
 
 @router.post("/training/model/train")
-def train_personal_model(background_tasks: BackgroundTasks, model: Literal["local","gen2","gen25"]="local"):
+def train_personal_model(background_tasks: BackgroundTasks, model: Literal["gen3"]="gen3"):
     db = SessionLocal()
     records = db.query(MotionDatasetRecord).order_by(MotionDatasetRecord.created_at.asc()).all()
     datasets = _dataset_payload(records)
     if not datasets:
         db.close()
         raise HTTPException(400, "Add at least one FBX motion clip before training.")
-    if model in ("gen2","gen25") and (len(datasets)<12 or importlib.util.find_spec("torch") is None):
+    if (len(datasets)<12 or importlib.util.find_spec("torch") is None):
         db.close()
-        raise HTTPException(400,"Gen 2 requires PyTorch and at least 12 clips.")
+        raise HTTPException(400,"Gen 3 requires PyTorch and at least 12 clips.")
     state = db.get(TrainingStatusRecord,model)
     if db.query(TrainingStatusRecord).filter(TrainingStatusRecord.status=="training").first():
         db.close()
@@ -543,10 +525,7 @@ def train_personal_model(background_tasks: BackgroundTasks, model: Literal["loca
         state.updated_at = datetime.utcnow()
     db.commit()
     db.close()
-    if model=="local":
-        background_tasks.add_task(_run_local_training, signature)
-    else:
-        background_tasks.add_task(_run_gen2_training, signature, model)
+    background_tasks.add_task(_run_gen2_training, signature, model)
     return {"status": "training", "message": f"Training started with {len(datasets)} motion clip(s)."}
 
 
@@ -975,7 +954,7 @@ def _build_motion(prompt, duration, fps, *, body_animation, facial_animation, ha
                 speed=speed,
                 exact_clip=exact_clip,
                 gen2_path=GEN2_PATH if gen2 in ("text","guided") else None,
-                gen25_path=GEN25_PATH if gen2=="gen25" else None,
+                gen3_path=GEN3_PATH if gen2=="gen3" else None,
                 guided=gen2 == "guided",
                 seamless_loop=seamless_loop,
             )
@@ -1017,9 +996,9 @@ def _build_motion(prompt, duration, fps, *, body_animation, facial_animation, ha
 
 
 def _generate_single(request, datasets, facial_enabled):
-    checkpoint = GEN25_PATH if request.gen2=="gen25" else GEN2_PATH
+    checkpoint = GEN3_PATH if request.gen2=="gen3" else GEN2_PATH
     if request.gen2 and (request.clip_id or request.use_neural_model or not checkpoint.is_file() or not datasets):
-        raise HTTPException(409, "Choose Gen 2 alone and train it on the current dataset first.")
+        raise HTTPException(409, "Choose Gen 3 alone and train it on the current dataset first.")
     if request.clip_id:
         datasets = [item for item in datasets if item["id"] == request.clip_id]
         if not datasets or request.prompt != datasets[0]["label"] or request.use_neural_model:
@@ -1096,7 +1075,7 @@ def _generate_segmented(request, datasets, facial_enabled):
     }
     if has_contacts:
         motion["contact_probability"] = probabilities
-    return motion, "gen2.5" if has_contacts else "timeline", timeline, None, request.fps
+    return motion, "gen3" if has_contacts else "timeline", timeline, None, request.fps
 
 
 @router.post("/animations/generate")
@@ -1234,12 +1213,12 @@ def _save_motion(db, character, motion, metadata, constraints):
     if plan.get("interaction") == "fridge" and not metadata.get("path") and not metadata.get("parent_id"):
         from animation.fridge import bake
         metadata["fridge"] = bake(motion, Path(character.file_path), plan["starts"])
-    if metadata["provider"] == "gen2.5":
+    if metadata["provider"] == "gen3":
         if not metadata.get("path") and (plan.get("seated_tv") or "Watching TV" in plan.get("actions",[])):
             from animation.lounge import bake
             metadata["lounge"] = bake(motion,Path(character.file_path),plan)
         motion["body_mask"] = np.any(motion["body_rotations"] != 0,axis=2).astype(np.uint8)
-        from backend.services.gen25 import quality
+        from backend.services.gen3 import quality
         metadata["quality"] = quality(motion["body_rotations"],motion["root_translation"],
                                       metadata["fps"]*metadata["speed"])
     animation_dir = DATA_DIR / "animations" / animation_id
@@ -1410,21 +1389,10 @@ def hardware():
 
 @router.get("/system/health")
 def health():
-    db = SessionLocal()
-    records = db.query(MotionDatasetRecord).order_by(MotionDatasetRecord.created_at.asc()).all()
-    datasets = _dataset_payload(records)
-    state = db.query(TrainingStatusRecord).filter(TrainingStatusRecord.id == "local").first()
-    signature = dataset_signature(datasets)
-    local_model_ready = bool(
-        state
-        and state.status == "ready"
-        and state.trained_signature == signature
-        and LOCAL_MODEL_PATH.is_file()
-    )
-    db.close()
+    training = local_training_status()
     return {
         "status": "ok",
         "procedural_provider": "implemented",
-        "neural_provider": "local" if local_model_ready else "not-trained",
-        "local_dataset_count": len(datasets),
+        "neural_provider": "gen3" if training["model_ready"] else "not-trained",
+        "local_dataset_count": training["dataset_count"],
     }

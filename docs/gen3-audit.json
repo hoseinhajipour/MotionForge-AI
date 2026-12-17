@@ -1,0 +1,14 @@
+{
+  "schema": "motionforge.temporal.3",
+  "signature": "0f708e0387a9f9f2296fc15fdf4d85c292fc8965acb55f61dcca84a8e0732175",
+  "epoch": 35,
+  "train": 1857,
+  "validation": 233,
+  "test": 228,
+  "task": "Matched reference restoration with Gaussian Euler noise, sigma 0.025 rad. Equal clip weights.",
+  "noisy_deg": 2.278412486153392,
+  "restored_deg": 2.0059298407794075,
+  "noisy_accel_rad_s2": 100.20616462136599,
+  "restored_accel_rad_s2": 79.71948022338135,
+  "clean_pose_change_deg": 0.48466847801488094
+}

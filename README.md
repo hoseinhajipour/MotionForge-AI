@@ -105,7 +105,7 @@ The portable Agent Skills package is [.agents/skills/motionforge](.agents/skills
 After the skill changes are pushed to this GitHub repository, install it into another project with the cross-agent `skills` CLI:
 
 ```powershell
-npx skills add https://github.com/hajipourrabinet/MotionForge-AI/tree/main/.agents/skills/motionforge `
+npx skills add https://github.com/hoseinhajipour/MotionForge-AI/tree/main/.agents/skills/motionforge `
   --agent codex --agent claude-code --agent gemini-cli --copy -y
 ```
 

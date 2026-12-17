@@ -37,7 +37,7 @@ def choose(part,data,previous):
             clip,score = candidate,confidence
     preferred = [d for d in data if d["label"].lower()==label]
     if not preferred and (clip is None or score<.25):
-        raise ValueError(f"No reliable Gen 2.5 reference for {part}")
+        raise ValueError(f"No reliable Gen 3 reference for {part}")
     candidates = preferred or [d for d in data if d["label"]==clip["label"]]
     def cost(item):
         pose,_ = _read_clip(item["motion_path"])

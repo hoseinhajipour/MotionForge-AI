@@ -4,14 +4,16 @@ import tempfile
 import numpy as np
 import torch
 from torch.nn import functional as F
-from backend.services.gen25 import features, contact_targets, network, SCHEMA, WIDTH
+from backend.services.gen3 import features, contact_targets, network, SCHEMA, WIDTH
 from backend.services.local_motion_model import _read_clip
 from backend.services.train_gen2 import prepare
 from motionforge.core import _text_features, dataset_signature
 from tools.audit_model import records, LOCAL_MODEL_PATH
 
 
-def train(data,path,epochs=15):
+def train(data,path,epochs=35):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(torch.cuda.get_device_name() if device=="cuda" else device,flush=True)
     torch.manual_seed(25)
     torch.set_num_threads(3)
     rng = np.random.default_rng(25)
@@ -27,8 +29,8 @@ def train(data,path,epochs=15):
             idx = np.minimum(start+np.arange(48),len(x)-1)
             samples[0 if tr[i] else 1 if val[i] else 2].append(
                 np.column_stack((x[idx],c[idx],np.broadcast_to(text,(48,96)))))
-    training,valid,held = [torch.tensor(np.array(s),dtype=torch.float32) for s in samples]
-    model = network()
+    training,valid,held = [torch.tensor(np.array(s),dtype=torch.float32,device=device) for s in samples]
+    model = network().to(device)
     optimizer = torch.optim.AdamW(model.parameters(),lr=.002)
     def loss(batch,noise):
         truth = batch[:,:,:WIDTH+3]
@@ -54,17 +56,17 @@ def train(data,path,epochs=15):
                 best = score
                 state = {k:v.clone() for k,v in model.state_dict().items()}
                 selected = epoch+1
-        print(f"{10+85*(epoch+1)/epochs:.1f}% Gen 2.5 epoch {epoch+1} validation {score:.5f}",flush=True)
+        print(f"{10+85*(epoch+1)/epochs:.1f}% Gen 3 epoch {epoch+1} validation {score:.5f}",flush=True)
     model.load_state_dict(state)
     with torch.no_grad():
-        metrics = dict(validation=best,test_loss=loss(held,noise(held)).item(),test_count=int(test.sum()))
+        metrics = dict(device=device,validation=best,test_loss=loss(held,noise(held)).item(),test_count=int(test.sum()))
     if not np.isfinite(metrics["test_loss"]):
         raise ValueError("Invalid checkpoint")
     path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         from pathlib import Path
         candidate = Path(tmp)/"candidate.npz"
-        np.savez_compressed(candidate,**{k:v.numpy() for k,v in state.items()},schema=SCHEMA,
+        np.savez_compressed(candidate,**{k:v.cpu().half().numpy() for k,v in state.items()},schema=SCHEMA,
             signature=dataset_signature(data),best_epoch=selected,train_count=int(tr.sum()),
             validation_count=int(val.sum()),metrics=json.dumps(metrics))
         candidate.replace(path)
@@ -78,4 +80,4 @@ if __name__=="__main__":
     data = records()
     if args.signature and dataset_signature(data)!=args.signature:
         raise ValueError("Dataset changed")
-    train(data,LOCAL_MODEL_PATH.with_name("gen25.npz"))
+    train(data,LOCAL_MODEL_PATH.with_name("gen3.npz"))

@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
-from backend.services.gen25 import features, rotations, WIDTH, quality, SCHEMA, refine, network
-from backend.services.plan_gen25 import plan, sample
+from backend.services.gen3 import features, rotations, WIDTH, quality, SCHEMA, refine, network
+from backend.services.plan_gen3 import plan, sample
 from motionforge.core import dataset_signature
 from motionforge.gen2 import MAIN
 

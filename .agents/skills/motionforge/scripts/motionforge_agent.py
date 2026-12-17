@@ -166,7 +166,7 @@ def _add_generation_options(parser, *, duration=4.0):
     parser.add_argument("--emotion", default="Neutral")
     parser.add_argument("--emotion-intensity", type=float, default=0.6)
     parser.add_argument("--style", default="realistic")
-    parser.add_argument("--gen2", choices=("gen25", "guided", "text"))
+    parser.add_argument("--gen2", choices=("gen3",))
     parser.add_argument("--neural-model", action="store_true")
     parser.add_argument("--root-motion", action="store_true")
     parser.add_argument("--loop", action="store_true")

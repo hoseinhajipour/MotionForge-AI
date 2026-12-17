@@ -6,7 +6,7 @@ from motionforge.core import _text_features, dataset_signature
 from motionforge.gen2 import MAIN
 
 WIDTH = 6*len(MAIN)
-SCHEMA = "motionforge.temporal.2.5"
+SCHEMA = "motionforge.temporal.3"
 
 
 def features(body, root, fps):
@@ -26,10 +26,19 @@ def rotations(six):
 
 def network():
     from torch import nn
-    return nn.Sequential(nn.Conv1d(WIDTH+3+96,96,1),nn.SiLU(),
-                         nn.Conv1d(96,96,5,padding=2,padding_mode="replicate"),nn.SiLU(),
-                         nn.Conv1d(96,96,5,padding=4,dilation=2,padding_mode="replicate"),nn.SiLU(),
-                         nn.Conv1d(96,WIDTH+5,1))
+    class Residual(nn.Module):
+        def __init__(self, dilation):
+            super().__init__()
+            self.block = nn.Sequential(
+                nn.Conv1d(64,64,5,groups=64,dilation=dilation,padding=2*dilation,padding_mode="replicate"),
+                nn.SiLU(), nn.Conv1d(64,64,1))
+
+        def forward(self, x):
+            return x + self.block(x)
+
+    return nn.Sequential(nn.Conv1d(WIDTH+99,64,1), nn.SiLU(),
+                         *(Residual(d) for d in (1,2,4,2,1)),
+                         nn.Conv1d(64,WIDTH+5,1))
 
 
 def contact_targets(body,root,fps):
@@ -51,10 +60,10 @@ def load(path,stamp,signature):
     import torch
     with np.load(path,allow_pickle=False) as data:
         if str(data["schema"])!=SCHEMA or str(data["signature"])!=signature:
-            raise ValueError("Update Gen 2.5 for the current dataset.")
+            raise ValueError("Update Gen 3 for the current dataset.")
         model = network()
         model.load_state_dict({k:torch.from_numpy(data[k]) for k in model.state_dict()})
-    return model.eval()
+    return model.eval().to("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def quality(body,root,fps):
@@ -74,11 +83,11 @@ def refine(path,datasets,prompt,body,root,fps):
     caption = np.broadcast_to(_text_features(prompt),(len(body),96))
     x = torch.from_numpy(np.column_stack((base,caption)).astype(np.float32))
     with torch.inference_mode():
-        out = model(x.T[None])[0].T.numpy()
+        out = model(x.T[None].to(next(model.parameters()).device))[0].T.cpu().numpy()
     # Bound neural corrections to protect clean captures from large deviations.
     refined = base + np.clip(out[:,:WIDTH+3],-.055,.055)
     if not np.isfinite(out).all():
-        raise ValueError("Non-finite Gen 2.5 prediction")
+        raise ValueError("Non-finite Gen 3 prediction")
     candidate = body.copy()
     candidate[:,MAIN,:3] = rotations(refined[:,:WIDTH]).as_euler("XYZ").reshape(len(body),-1,3)
     correction = np.cumsum((refined[:,-3:]-base[:,-3:])*4/fps,axis=0)

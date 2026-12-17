@@ -28,7 +28,7 @@ class GenerateRequest(BaseModel):
     hand_animation: bool = True
     root_motion: bool = False
     use_neural_model: bool = False
-    gen2: Literal["text", "guided", "gen25"] | None = None
+    gen2: Literal["gen3"] | None = None
     clip_id: str | None = None
     constraints: bool = True
     bind_pose: bool = False

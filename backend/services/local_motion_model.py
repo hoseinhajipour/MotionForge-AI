@@ -138,7 +138,7 @@ def _gen2(path, stamp, signature):
 
 def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_motion,
                           model_path: Path | None = None, speed=1.0, exact_clip=False,
-                          gen2_path=None, guided=False, seamless_loop=False, gen25_path=None):
+                          gen2_path=None, guided=False, seamless_loop=False, gen3_path=None):
     n = max(1, int(round(duration * fps)))
     net = _gen2(gen2_path,gen2_path.stat().st_mtime_ns,dataset_signature(datasets)) if gen2_path else None
     timeline = None
@@ -148,12 +148,12 @@ def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_
         if net:
             return net.guided(labels[path], size, _read_clip(path))
         return _read_clip(path,size)
-    if gen25_path:
-        from .plan_gen25 import plan
-        from .gen25 import refine
+    if gen3_path:
+        from .plan_gen3 import plan
+        from .gen3 import refine
         rotations,root,timeline = plan(prompt,datasets,duration,fps,speed,seamless_loop)
         rotations,root = rotations.copy(),root.copy()
-        contacts = refine(gen25_path,datasets,prompt,rotations,root,fps)
+        contacts = refine(gen3_path,datasets,prompt,rotations,root,fps)
         n = len(root)
         source_id = timeline["clips"][0] if len(timeline["clips"])==1 else None
     elif net and not guided:
@@ -209,7 +209,7 @@ def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_
             if any(f in joint for f in ("thumb", "index", "middle", "ring", "pinky")):
                 body[:, index] = 0
     if not root_motion:
-        if gen25_path and timeline and "Watching TV" in timeline.get("actions",[]):
+        if gen3_path and timeline and "Watching TV" in timeline.get("actions",[]):
             # Sitting needs local hip travel even when scene locomotion is off.
             root[:,[0,2]] -= root[:1,[0,2]]
         else:
@@ -227,10 +227,10 @@ def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_
     }
     if timeline:
         result["timeline"] = timeline
-    if gen25_path:
+    if gen3_path:
         result["contact_probability"] = contacts
         result["running_cycle"] = timeline.get("gait",False)
-        return result,"gen2.5"
+        return result,"gen3"
     if net:
         return result, "gen2-guided" if guided else "gen2"
     if timeline:

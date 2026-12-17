@@ -67,7 +67,7 @@ export type Motion = {
   warnings?: string[];
 };
 
-const API = "http://127.0.0.1:8010/api";
+const API = (location.search.includes("gen3studio") ? "http://127.0.0.1:18010/api" : "http://127.0.0.1:8010/api");
 const QUICK_ACTIONS = [
   { label: "Idle", prompt: "Standing Idle" },
   { label: "Walk", prompt: "Normal Walk" },
@@ -368,8 +368,8 @@ function App() {
   const [faceEnabled, setFaceEnabled] = useState(true);
   const [handsEnabled, setHandsEnabled] = useState(true);
   const [rootMotion, setRootMotion] = useState(false);
-  const [engine,setEngine] = useState("library");
-  const gen2 = engine==="gen25" || engine==="guided" || engine==="text";
+  const [engine,setEngine] = useState("gen3");
+  const gen2 = engine==="gen3";
   const useNeural = engine==="neural";
   const [seamlessLoop, setSeamlessLoop] = useState(false);
   const seed = 42;
@@ -923,7 +923,7 @@ function App() {
             </div>)}
         </section>
   ), [history, query, motion?.id, isGenerating, deletingAnimationId, project?.id]);
-  const providerName = motion?.provider==="gen2.5" ? "Gen 2.5" : motion?.provider==="gen2" ? "Gen 2 · Text only"
+  const providerName = motion?.provider==="gen3" ? "Gen 3" : motion?.provider==="gen2" ? "Gen 2 · Text only"
     : motion?.provider==="gen2-guided" ? "Gen 2 · Guided"
     : motion?.provider === "pose-editor" ? "Edited animation"
     : motion?.provider === "bind-pose" ? "Bind pose"
@@ -956,7 +956,7 @@ function App() {
         <nav><a href="#/studio" aria-current={!trainPage?"page":undefined}><Film/>Animation studio</a>
         <a href="#/training" aria-current={trainPage?"page":undefined}><Cpu/>AI training</a></nav>
         <div className="top-actions">
-          <span className="chip"><i className={trainingStatus?.model_ready || trainingStatus?.gen2?.ready?"online":""}/>{trainingStatus?.model_ready || trainingStatus?.gen2?.ready?"Model ready":trainingStatus?.status??"Connecting"}</span>
+          <span className="chip"><i className={trainingStatus?.gen3?.ready?"online":""}/>{trainingStatus?.gen3?.ready?"Model ready":trainingStatus?.status??"Connecting"}</span>
           {!trainPage && <div className="export-actions">
             <select aria-label="Export format" value={format} disabled={exporting}
               onChange={event=>setFormat(event.target.value==="fbx"?"fbx":"glb")}>
@@ -1111,13 +1111,10 @@ function App() {
             <label className="field-label">Motion source
               <select aria-label="Motion source" value={engine} disabled={!bodyEnabled} onChange={e=>setEngine(e.target.value)}>
                 <option value="library">Library + procedural fallback</option>
-                <option disabled={!trainingStatus?.gen25?.ready} value="gen25">Gen 2.5 · Adaptive</option>
-                <option disabled={!trainingStatus?.gen2?.ready} value="guided">Gen 2 · Guided</option>
-                <option disabled={!trainingStatus?.gen2?.ready} value="text">Gen 2 · Text only</option>
-                <option disabled={!trainingStatus?.model_ready} value="neural">Gen 1 · Neural {trainingStatus?.model_ready?"":"· train first"}</option>
+                <option disabled={!trainingStatus?.gen3?.ready} value="gen3">Gen 3 · Adaptive</option>
               </select>
             </label>
-            {gen2 && <small>{engine==="gen25" ? "Matches motion clips and refines body movement and foot contacts." : !trainingStatus?.gen2?.ready ? "Train Gen 2 on your current dataset first." : engine==="guided" ? "Transformer with 17 guide poses from each matched clip." : "Transformer from text alone. Experimental, motion may be subtle."}</small>}
+            {gen2 && <small>Matches clips and refines body movement and foot contacts.</small>}
             {useNeural && /then|سپس/i.test(prompt) && <small>Sequences use local clips.</small>}
         <div className="field-grid">
           <label>Duration (sec)
@@ -1165,7 +1162,7 @@ function App() {
               <small>Generate again to apply changes. Export uses the current animation.</small>}
             {!project ? <small>Select a project to generate motion.</small> : bodyEnabled && !boneNames.length ? <small>Body animation requires a rigged character.</small> : null}
             {keys.length>0 && <small>Save or reset changes in Pose editor first.</small>}
-            <button className="primary generate" onClick={()=>generate()} disabled={isGenerating || (bodyEnabled && ((gen2 && !(engine==="gen25" ? trainingStatus?.gen25?.ready : trainingStatus?.gen2?.ready)) || (useNeural && !trainingStatus?.model_ready))) || !project || !character || (!prompt.trim() && !segments.some(item=>item.prompt.trim())) || (bodyEnabled && !boneNames.length) || duration<.1 || duration>60 || !!keys.length || (!bodyEnabled && !(canAnimateFace && faceEnabled))}>
+            <button className="primary generate" onClick={()=>generate()} disabled={isGenerating || (bodyEnabled && ((gen2 && !trainingStatus?.gen3?.ready) || (useNeural && !trainingStatus?.model_ready))) || !project || !character || (!prompt.trim() && !segments.some(item=>item.prompt.trim())) || (bodyEnabled && !boneNames.length) || duration<.1 || duration>60 || !!keys.length || (!bodyEnabled && !(canAnimateFace && faceEnabled))}>
               {isGenerating?<LoaderCircle className="spin"/>:<WandSparkles/>}{isGenerating?"Generating…":"Generate animation"}
             </button>
           </div>

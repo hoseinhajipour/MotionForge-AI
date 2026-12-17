@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState,useMemo} from "react";
 import {Cpu, FilePlus2, Database, RefreshCw, Search, Trash2, ArrowUpRight, CloudDownload, Video} from "lucide-react";
-const API="http://127.0.0.1:8010/api";
+const API=(location.search.includes("gen3studio") ? "http://127.0.0.1:18010/api" : "http://127.0.0.1:8010/api");
 type MotionDataset = {
   id: string;
   source_name: string;
@@ -35,7 +35,7 @@ type MixamoClip = {
 };
 
 type TrainingStatus = {
-  gen25?: {ready:boolean;epoch?:number};
+  gen3?: {can_train:boolean;ready:boolean;epoch?:number};
   gen2?: { ready:boolean; can_train:boolean; train?:number; validation?:number; epoch?:number;
     error?:string; metrics?:{test_count:number;mean_angle_deg:number;root_error_m:number} };
   status: string;
@@ -172,12 +172,12 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
     }
   }
 
-  async function startLocalTraining(gen2:boolean|"gen25"=false) {
+  async function startLocalTraining() {
     setIsStartingTraining(true);
     setStatus("Starting local model training...");
     setStatusKind("info");
     try {
-      const response = await fetch(`${API}/training/model/train`+(gen2==="gen25"?"?model=gen25":gen2?"?model=gen2":""), { method: "POST" });
+      const response = await fetch(`${API}/training/model/train`, { method: "POST" });
       if (!response.ok) throw new Error(`Training could not start (${response.status}): ${await response.text()}`);
       const result = await response.json();
       await refreshTraining();
@@ -336,14 +336,14 @@ export function TrainingPage({tools,tryClip}:{tools:ReturnType<typeof useTrainin
     motionDatasetSearch,setMotionDatasetSearch,reload}=tools;
   const [page,setPage]=useState(0);
   const [source,setSource]=useState("Local FBX");
-  const second=trainingStatus?.gen2;
+  const second=trainingStatus?.gen3;
   const busy=trainingStatus?.status==="training" || isStartingTraining;
   const gen2Reason = !trainingStatus
     ? "Waiting for the training service."
     : !second?.can_train
       ? "Install PyTorch for training."
       : trainingStatus.dataset_count < 12
-        ? "Gen 2 needs at least 12 motion clips."
+        ? "Gen 3 needs at least 12 motion clips."
         : busy
           ? "Training is already running."
           : "";
@@ -365,21 +365,11 @@ export function TrainingPage({tools,tryClip}:{tools:ReturnType<typeof useTrainin
         <button className="secondary" onClick={reload}><RefreshCw/> Refresh</button></div>
       <div className="training-layout">
         <div className="train-side">
-          <section><h2><Cpu/> Gen 2 · Transformer</h2>
-            <div className="stat"><span>Checkpoint</span><strong>{second?.ready?"Ready":second?.train?"Dataset changed":"Not trained"}</strong></div>
-            {second?.metrics && <>
-              <div className="stat"><span>Train / validation / test</span><strong>{second.train} / {second.validation} / {second.metrics.test_count}</strong></div>
-              <div className="stat"><span>Best epoch</span><strong>{second.epoch}</strong></div>
-              <div className="stat"><span>Test rotation error</span><strong>{second.metrics.mean_angle_deg.toFixed(2)}°</strong></div>
-              <div className="stat"><span>Test root error</span><strong>{second.metrics.root_error_m.toFixed(2)} m</strong></div>
-            </>}
-            <small>Masked motion tokens · CPU · Separate weights from Gen 1</small>
-            {second?.error && !busy && <small className="training-warning">{second.error}</small>}
+          <section>
             {gen2Reason && <small className="training-warning">{gen2Reason}</small>}
-            <button className="primary" title={gen2Reason || "Train the Gen 2 transformer on this computer"} disabled={Boolean(gen2Reason)} onClick={()=>void startLocalTraining(true)}>Train Gen 2</button>
-            <h2>Gen 2.5 · Temporal model</h2>
-            <small>{trainingStatus?.gen25?.ready ? "Ready · epoch "+trainingStatus.gen25.epoch : "Train with your motion library to enable Gen 2.5."}</small>
-            <button className="primary" disabled={Boolean(gen2Reason)} onClick={()=>void startLocalTraining("gen25")}>Train Gen 2.5</button>
+            <h2>Gen 3 · Temporal model</h2>
+            <small>{trainingStatus?.gen3?.ready ? "Ready · epoch "+trainingStatus.gen3.epoch : "Train with your motion library to enable Gen 3."}</small>
+            <button className="primary" disabled={Boolean(gen2Reason)} onClick={()=>void startLocalTraining()}>Train Gen 3</button>
           </section>
           <section><h2><Cpu/> Training status</h2>
             <div className="stat"><span>Status</span><strong>{trainingStatus?.status ?? "Connecting…"}</strong></div>
@@ -387,13 +377,6 @@ export function TrainingPage({tools,tryClip}:{tools:ReturnType<typeof useTrainin
             <div className="stat"><span>FBX importer</span><strong>{trainingStatus?.blender_available?"Blender ready":"Unavailable"}</strong></div>
             {busy && <progress aria-label="Training progress" max="1" value={trainingStatus?.progress ?? 0}/>}
             <p>{trainingStatus?.message}</p>
-          <button
-            className="training-start"
-            onClick={() => void startLocalTraining()}
-            disabled={!trainingStatus?.dataset_count || isStartingTraining || trainingStatus.status === "training"}
-          >
-            {trainingStatus?.status === "training" ? "Training local model..." : "Train Gen 1"}
-          </button>
           <small className="training-device">{trainingStatus?.training_device ?? "Local CPU"} · no cloud upload</small>
 
           </section>

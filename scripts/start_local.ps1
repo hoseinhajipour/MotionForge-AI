@@ -25,6 +25,8 @@ function Wait-LocalUrl([string]$Url, $Process, [string]$LogPath) {
 }
 
 $python = Join-Path $root ".venv\Scripts\python.exe"
+$gen3Python = Join-Path $HOME ".venvs/motionforge3/Scripts/python.exe"
+if (Test-Path $gen3Python) { $python = $gen3Python }
 if (-not (Test-Path $python)) { $python = (Get-Command python).Source }
 $backendUrl = "http://127.0.0.1:8010/api/system/health"
 if (-not (Test-LocalUrl $backendUrl)) {

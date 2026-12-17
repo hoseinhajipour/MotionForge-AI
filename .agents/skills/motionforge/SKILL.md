@@ -50,13 +50,13 @@ Create these seven saved clips for one imported character:
 python "<SKILL_DIR>\scripts\motionforge_agent.py" generate-set `
   --character-id CHARACTER_ID `
   --project-id PROJECT_ID `
-  --gen2 gen25 `
+  --gen2 gen3 `
   --fps 30 `
   --duration 3 `
   --output storage/agent_exports/player-controller.json
 ```
 
-The preset creates standing idle, walk, run, jump, crouch idle, crouched walk, and death clips. It saves each clip to the selected character's project history. Use `--style`, `--emotion`, `--speed`, `--root-motion`, `--seed`, `--no-face`, or `--no-hands` to change the set. Omit `--gen2 gen25` to use clip retrieval with procedural fallback. Gen 2.5 needs to show `ready: true` in `status`.
+The preset creates standing idle, walk, run, jump, crouch idle, crouched walk, and death clips. It saves each clip to the selected character's project history. Use `--style`, `--emotion`, `--speed`, `--root-motion`, `--seed`, `--no-face`, or `--no-hands` to change the set. Omit `--gen2 gen3` to use clip retrieval with procedural fallback. Gen 3 needs to show `ready: true` in `status`.
 
 For a single motion, use the exact source clip label when it is known:
 
@@ -65,7 +65,7 @@ python "<SKILL_DIR>\scripts\motionforge_agent.py" generate `
   --character-id CHARACTER_ID `
   --project-id PROJECT_ID `
   --prompt "Crouched Walk" `
-  --gen2 gen25 `
+  --gen2 gen3 `
   --duration 3 `
   --loop
 ```
@@ -78,7 +78,7 @@ Use the sequence command to set the timing of each prompt segment:
 python "<SKILL_DIR>\scripts\motionforge_agent.py" sequence `
   --character-id CHARACTER_ID `
   --project-id PROJECT_ID `
-  --gen2 gen25 `
+  --gen2 gen3 `
   --step "0:2:walk forward" `
   --step "2:3.5:open the refrigerator" `
   --step "3.5:5:reach for a bottle" `
@@ -89,7 +89,7 @@ python "<SKILL_DIR>\scripts\motionforge_agent.py" sequence `
   --root-motion
 ```
 
-Each step becomes a saved part of one timeline. Motion clips are retrieved locally and transitions are blended. For a free-form prompt with an optional scene setup, call `generate` directly with the full prompt and `--gen2 gen25`. Scenes that need a refrigerator, bottle, or sofa prop currently depend on the built-in scenario planner and a compatible rig; review the saved preview for the exact sequence and prop behavior before using it as a final cutscene. A custom prompt cannot infer arbitrary object geometry or guarantee hand contact.
+Each step becomes a saved part of one timeline. Motion clips are retrieved locally and transitions are blended. For a free-form prompt with an optional scene setup, call `generate` directly with the full prompt and `--gen2 gen3`. Scenes that need a refrigerator, bottle, or sofa prop currently depend on the built-in scenario planner and a compatible rig; review the saved preview for the exact sequence and prop behavior before using it as a final cutscene. A custom prompt cannot infer arbitrary object geometry or guarantee hand contact.
 
 ## Review and export
 
@@ -115,7 +115,7 @@ Agents can call the FastAPI endpoints directly. Resolve a character and its proj
   "facial_animation": true,
   "hand_animation": true,
   "root_motion": true,
-  "gen2": "gen25"
+  "gen2": "gen3"
 }
 ```
 
@@ -124,8 +124,7 @@ Use `segments: [{"start": 0, "end": 2, "prompt": "walk"}, ...]` for an explicitl
 ## Local model guidance
 
 - `library` retrieves a suitable local clip and uses procedural motion when there is no reliable match.
-- `gen25` plans one-to-eight action sequences from local clip references and applies the local contact model. It can return an error when the prompt has no reliable guide.
-- `guided` and `text` require a trained Gen 2 checkpoint; text mode is experimental.
+- `gen3` plans one-to-eight action sequences from local clip references and applies the local contact model. It can return an error when the prompt has no reliable guide.
 - Keep `root_motion` enabled for travel through the scene. Disable it for in-place controller cycles.
 - Facial movement only appears when the imported rig has matching blend shapes or face bones.
 - Check the response's `provider`, `warnings`, `timeline`, and the preview before exporting.
