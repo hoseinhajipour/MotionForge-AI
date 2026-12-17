@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "signature": "cbc9db5e5e69d134dac9e920e2f0f49535809dcf52d7cf8ec84398faff4bbc9d",
+  "parameters": 26472,
+  "clips": 2317,
+  "units": {
+    "legacy-centimeters": 2317
+  },
+  "distinct_labels": 2111,
+  "joints": [
+    "hips",
+    "spine",
+    "chest",
+    "upper_chest",
+    "neck",
+    "head",
+    "left_clavicle",
+    "left_upper_arm",
+    "left_forearm",
+    "left_hand",
+    "right_clavicle",
+    "right_upper_arm",
+    "right_forearm",
+    "right_hand",
+    "left_upper_leg",
+    "left_lower_leg",
+    "left_foot",
+    "left_toe",
+    "right_upper_leg",
+    "right_lower_leg",
+    "right_foot",
+    "right_toe"
+  ],
+  "frames_per_clip": 64,
+  "split": "training reconstruction, not held-out",
+  "mean_rotation_deg": 20.8460626125112,
+  "mean_root_error_m": 0.6097932557929524,
+  "median_rotation_deg": 20.337283920678594,
+  "p90_rotation_deg": 28.955258664521104,
+  "worst": [
+    [
+      41.01675205970134,
+      0.20238107442855835,
+      "Breakdance Single Handstand Spin"
+    ],
+    [
+      39.84477737767005,
+      0.5202707052230835,
+      "Back Squat Workout"
+    ],
+    [
+      39.35435785806538,
+      3.1663284301757812,
+      "Sliding Corkscrew To Kip Up"
+    ],
+    [
+      38.069306704304466,
+      2.322652578353882,
+      "High Leg Swing To Crouched Land"
+    ],
+    [
+      37.83852203516358,
+      0.21226736903190613,
+      "Rifle Jump Idle"
+    ]
+  ]
+}

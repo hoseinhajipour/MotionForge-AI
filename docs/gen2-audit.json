@@ -1,0 +1,20 @@
+{
+  "test_count": 228,
+  "steps": 32,
+  "unknown": 4,
+  "mean_angle_deg": 22.29335055146088,
+  "median_angle_deg": 21.870472470074358,
+  "root_error_m": 0.5951536893844604,
+  "mean_frame_change_rad": 0.009559553116559982,
+  "mean_angular_acceleration_rad": 0.01084101852029562,
+  "mean_root_acceleration_m": 0.008448490872979164,
+  "parameters": 299208,
+  "best_epoch": 29,
+  "train_count": 1857,
+  "validation_count": 233,
+  "signature": "0f708e0387a9f9f2296fc15fdf4d85c292fc8965acb55f61dcca84a8e0732175",
+  "tokens": 192,
+  "vocabulary": 1000,
+  "inference_median_ms": 6.95100000120874,
+  "inference_p95_ms": 10.984295000707785
+}

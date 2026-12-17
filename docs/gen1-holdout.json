@@ -1,0 +1,7 @@
+{
+  "signature": "cbc9db5e5e69d134dac9e920e2f0f49535809dcf52d7cf8ec84398faff4bbc9d",
+  "train_count": 1851,
+  "test_count": 232,
+  "mean_angle_deg": 25.843966518848973,
+  "root_error_m": 0.7055480480194092
+}

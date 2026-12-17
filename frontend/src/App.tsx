@@ -1,0 +1,1184 @@
+import { PosePanel, poseAt, type PoseKey, type Limits } from "./PosePanel";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
+import { Grid, Line, OrbitControls, useGLTF } from "@react-three/drei";
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { Box, Film, Cpu, Download, FolderOpen, Upload, WandSparkles, RotateCcw, Pencil, Trash2, Plus, PlayCircle,
+ Grid3x3, Bone, Maximize, Minimize, Search, Layers3, SlidersHorizontal, Activity, LoaderCircle, Waypoints, Undo2 } from "lucide-react";
+import { mapBones, normalizeRigName } from "./rig";
+import { kitchen, lounge, type Fridge, type Lounge } from "./kitchen";
+import { Timeline, type TimelineSegment } from "./Timeline";
+import { TrainingPage, useTraining } from "./Training";
+
+type Character = {
+  id: string;
+  name: string;
+  thumbnail_url?: string | null;
+  manifest: {
+    character_type: string;
+    bone_count?: number;
+    skeleton?: { bone_count: number; bone_names: string[] };
+    facial_blend_shapes: string[];
+    facial_bones?: string[];
+    missing_external_images?: string[];
+    capabilities: Record<string, boolean>;
+  };
+};
+
+type Project = {
+  id: string;
+  name: string;
+  character_id: string;
+  character_name: string;
+  animation_count: number;
+};
+
+type HistoryItem = {
+  id: string;
+  prompt: string;
+  duration: number;
+  fps: number;
+  emotion: string;
+  style: string;
+  created_at: string;
+};
+
+export type Motion = {
+  fridge?: Fridge;
+  lounge?: Lounge;
+  id: string;
+  emotion: string;
+  emotion_intensity: number;
+  style: string;
+  fps: number;
+  speed?: number;
+  duration: number;
+  frame_count: number;
+  provider: string;
+  contacts?: {max_lift_m: number; limited_frames: number};
+  timeline?: { pause_seconds: number; drink: number; actions?: string[]; segments?: TimelineSegment[] };
+  canonical_joints: string[];
+  body_rotations: number[][][];
+  root_translation: number[][];
+  facial_weights: number[][];
+  face_channels: string[];
+  available_channels: { body: boolean; facial: boolean; hands: boolean };
+  warnings?: string[];
+};
+
+const API = "http://127.0.0.1:8010/api";
+const QUICK_ACTIONS = [
+  { label: "Idle", prompt: "Standing Idle" },
+  { label: "Walk", prompt: "Normal Walk" },
+  { label: "Run", prompt: "Run Forward" },
+  { label: "Jump", prompt: "Jump Up" },
+  { label: "Crouch idle", prompt: "Crouch Idle" },
+  { label: "Crouch walk", prompt: "Crouched Walk" },
+  { label: "Death", prompt: "Death From Standing Idle" },
+];
+async function renderCharacterThumbnail(url: string): Promise<string> {
+  const gltf = await new GLTFLoader().loadAsync(url);
+  const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+  renderer.setSize(144, 144, false);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color("#252831");
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x44404a, 2));
+  const keyLight = new THREE.DirectionalLight(0xffffff, 2.4);
+  keyLight.position.set(3, 5, 4);
+  scene.add(keyLight);
+  scene.add(gltf.scene);
+
+  const bounds = new THREE.Box3().setFromObject(gltf.scene);
+  const size = bounds.getSize(new THREE.Vector3());
+  const center = bounds.getCenter(new THREE.Vector3());
+  const maxDimension = Math.max(size.x, size.y, size.z, 1);
+  const camera = new THREE.PerspectiveCamera(35, 1, 0.01, maxDimension * 20);
+  const distance = maxDimension * 2.1;
+  camera.position.set(center.x + distance * 0.55, center.y + distance * 0.25, center.z + distance);
+  camera.lookAt(center);
+  renderer.render(scene, camera);
+
+  const thumbnail = renderer.domElement.toDataURL("image/jpeg", 0.82);
+  gltf.scene.traverse((object) => {
+    if (!(object instanceof THREE.Mesh)) return;
+    object.geometry.dispose();
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    materials.forEach((material) => {
+      Object.values(material).forEach((value) => {
+        if (value instanceof THREE.Texture) value.dispose();
+      });
+      material.dispose();
+    });
+  });
+  renderer.dispose();
+  return thumbnail;
+}
+
+function CharacterModel({ url, motion, row, index, bonesVisible, onBones, onRigCoverage }: {
+  url: string;
+  motion: Motion | null;
+  row?: number[][]; index: number; bonesVisible: boolean;
+  onBones: (names: string[]) => void;
+  onRigCoverage: (names: string[]) => void;
+}) {
+  const gltf = useGLTF(url);
+
+  const motionEuler = useRef(new THREE.Euler());
+  const motionQuaternion = useRef(new THREE.Quaternion());
+  const facialRestRotations = useRef(new Map<THREE.Bone, THREE.Euler>());
+  const boneRestRotations = useRef(new Map<THREE.Bone, THREE.Quaternion>());
+  const boneRestPositions = useRef(new Map<THREE.Bone, THREE.Vector3>());
+  const { scene } = gltf;
+  const invalidate = useThree(state => state.invalidate);
+  useEffect(() => {invalidate();},[invalidate,row,index,bonesVisible,motion]);
+  const mappedBones = useMemo(() => mapBones(scene, motion?.canonical_joints ?? []), [scene, motion?.canonical_joints]);
+  const hipsIndex = motion?.canonical_joints.indexOf("hips") ?? -1;
+  const hipsBone = hipsIndex >= 0 ? mappedBones[hipsIndex] : undefined;
+
+  useEffect(() => {
+    const names: string[] = [];
+    facialRestRotations.current.clear();
+    boneRestRotations.current.clear();
+    boneRestPositions.current.clear();
+    scene.traverse((object) => {
+      if (object instanceof THREE.Bone) {
+        names.push(object.name);
+        boneRestRotations.current.set(object, object.quaternion.clone());
+        boneRestPositions.current.set(object, object.position.clone());
+        if (/(face|jaw|eye|eyelid|mouth|lip|brow|cheek|tongue|nose)/i.test(object.name)) {
+          facialRestRotations.current.set(object, object.rotation.clone());
+        }
+      }
+      if (object instanceof THREE.SkinnedMesh) object.frustumCulled = false;
+    });
+    onBones(names);
+    return () => {
+      boneRestRotations.current.forEach((v, b) => b.quaternion.copy(v));
+      boneRestPositions.current.forEach((v, b) => b.position.copy(v));
+    };
+  }, [scene, onBones]);
+
+  useEffect(() => {
+    onRigCoverage(mappedBones.map((bone,i) => bone && motion ? motion.canonical_joints[i] : ""));
+  }, [mappedBones, motion, onRigCoverage]);
+
+  useEffect(() => {
+
+    if (!motion) {
+      boneRestRotations.current.forEach((rotation, bone) => bone.quaternion.copy(rotation));
+      boneRestPositions.current.forEach((position, bone) => bone.position.copy(position));
+    }
+  }, [motion, scene]);
+
+  useFrame(() => {
+    if (!motion || !motion.body_rotations.length) return;
+    if (!row) return;
+
+    motion.canonical_joints.forEach((jointName, jointIndex) => {
+      const bone = mappedBones[jointIndex];
+      if (!bone) return;
+      const rotation = row[jointIndex];
+      const restRotation = boneRestRotations.current.get(bone);
+      if (!restRotation) return;
+      motionEuler.current.set(rotation[0], rotation[1], rotation[2], "XYZ");
+      motionQuaternion.current.setFromEuler(motionEuler.current);
+      bone.quaternion.copy(restRotation).multiply(motionQuaternion.current);
+    });
+
+    const rootTranslation = motion.root_translation[index];
+    const hipsRestPosition = hipsBone ? boneRestPositions.current.get(hipsBone) : undefined;
+    if (hipsBone && hipsRestPosition && rootTranslation) {
+      scene.updateMatrixWorld(true);
+      const worldOffset = new THREE.Vector3(rootTranslation[0], rootTranslation[1], rootTranslation[2]);
+      const parent = hipsBone.parent;
+      if (parent) {
+        const inverseParentMatrix = parent.matrixWorld.clone().invert();
+        const localOrigin = new THREE.Vector3().applyMatrix4(inverseParentMatrix);
+        const localOffset = worldOffset.clone().applyMatrix4(inverseParentMatrix).sub(localOrigin);
+        hipsBone.position.copy(hipsRestPosition).add(localOffset);
+      } else {
+        hipsBone.position.copy(hipsRestPosition).add(worldOffset);
+      }
+    }
+
+    const facialWeights = motion.facial_weights[index] ?? [];
+    const facialChannelValues = new Map(motion.face_channels.map((name, i) => [normalizeRigName(name), facialWeights[i] ?? 0]));
+    scene.traverse((object) => {
+      if (!(object instanceof THREE.Mesh) || !object.morphTargetDictionary || !object.morphTargetInfluences) return;
+      Object.entries(object.morphTargetDictionary).forEach(([name, morphIndex]) => {
+        const channelValue = facialChannelValues.get(normalizeRigName(name));
+        if (channelValue !== undefined) object.morphTargetInfluences![morphIndex] = channelValue;
+      });
+    });
+
+    const jawOpen = facialChannelValues.get("jawopen") ?? 0;
+    facialRestRotations.current.forEach((rest, bone) => {
+      if (!/(lowerjaw|jaw|mandible)/i.test(bone.name)) return;
+      bone.rotation.set(rest.x + jawOpen * 0.35, rest.y, rest.z);
+    });
+  });
+
+  const props = useMemo(()=>motion?.fridge ? kitchen(motion.fridge.scale) : null,[motion?.fridge]);
+  const room = useMemo(()=>motion?.lounge ? lounge(motion.lounge) : null,[motion?.lounge]);
+  useFrame(()=>{if(props && motion?.fridge) props.pose(motion.fridge.frames[index]);});
+  const helper = useMemo(() => {
+    const lines = new THREE.SkeletonHelper(scene);
+    lines.renderOrder = 100;
+    const material = lines.material as THREE.LineBasicMaterial;
+    material.depthTest = false;
+    material.depthWrite = false;
+    material.vertexColors = false;
+    material.color.set("#76f7dc");
+    return lines;
+  }, [scene]);
+  useEffect(() => () => helper.dispose(), [helper]);
+  return <><primitive object={scene} />{room && <primitive object={room} />}{props && <primitive object={props.scene} />}{bonesVisible && <primitive object={helper} />}</>;
+}
+
+function CameraFit({url, angle, reset}: {url:string;angle:string;reset:number}) {
+  const {scene} = useGLTF(url);
+  const {camera,controls,size} = useThree();
+  const bounds = useMemo(()=>new THREE.Box3().setFromObject(scene),[scene]);
+  useEffect(()=>{
+    if (!(camera instanceof THREE.PerspectiveCamera) || !controls || !("target" in controls)) return;
+    const center=bounds.getCenter(new THREE.Vector3());
+    const dims=bounds.getSize(new THREE.Vector3());
+    const distance=Math.max(dims.y, dims.x/Math.max(.5,camera.aspect),dims.z)*.65 / Math.tan(camera.fov*Math.PI/360);
+    const dir = angle==="Kitchen" ? [-1,.13,-.27] : angle==="Side" ? [1,0,0] : angle==="Front" ? [0,0,1] : [.42,.17,1];
+    if(angle==="Kitchen") center.z+=.28;
+    if(angle==="Lounge") {
+      dir.splice(0,3,-1,.21,.38);
+      center.z+=.61;
+    }
+    camera.position.copy(center).addScaledVector(new THREE.Vector3(...dir).normalize(),distance*(angle==="Lounge"?1.55:1));
+    (controls.target as THREE.Vector3).copy(center);
+    camera.lookAt(center);
+    (controls as unknown as {update:()=>void}).update();
+  },[bounds,camera,controls,angle,reset,size.width,size.height]);
+  return null;
+}
+
+function CharacterFloorGrid({ url, onFloor }: { url: string; onFloor: (y: number) => void }) {
+  const { scene } = useGLTF(url);
+  const floorY = useMemo(() => {
+    scene.updateMatrixWorld(true);
+    const characterBounds = new THREE.Box3();
+    scene.traverse((object) => {
+      if (!(object instanceof THREE.SkinnedMesh)) return;
+      object.computeBoundingBox();
+      if (object.boundingBox && !object.boundingBox.isEmpty()) {
+        characterBounds.union(object.boundingBox.clone().applyMatrix4(object.matrixWorld));
+      }
+    });
+    return characterBounds.isEmpty() ? 0 : characterBounds.min.y;
+  }, [scene]);
+  useEffect(() => { onFloor(floorY); }, [floorY, onFloor]);
+
+  return <Grid position={[0, floorY, 0]} args={[20, 20]} cellSize={0.35} sectionSize={1.75} cellColor="#516074" sectionColor="#64758c" sectionThickness={1} fadeDistance={9} fadeStrength={1.5} />;
+}
+
+type PathPoint = { x: number; z: number };
+
+function PathEditor({ points, floorY, active, closed, onAdd }: {
+  points: PathPoint[]; floorY: number; active: boolean; closed: boolean;
+  onAdd: (point: PathPoint) => void;
+}) {
+  const linePoints = useMemo(
+    () => points.map((point) => [point.x, floorY + 0.02, point.z] as [number, number, number]),
+    [points, floorY],
+  );
+  const looped = closed && linePoints.length > 2 ? [...linePoints, linePoints[0]] : linePoints;
+  return <>
+    {active && <mesh rotation-x={-Math.PI / 2} position-y={floorY}
+      onPointerDown={(event) => { event.stopPropagation(); onAdd({ x: event.point.x, z: event.point.z }); }}>
+      <planeGeometry args={[80, 80]} />
+      <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+    </mesh>}
+    {looped.length > 1 && <Line points={looped} color="#56dfbf" lineWidth={2.5} />}
+    {linePoints.map((point, index) => <mesh key={index} position={point}>
+      <sphereGeometry args={[index === 0 ? 0.055 : 0.04, 12, 12]} />
+      <meshBasicMaterial color={index === 0 ? "#ffba76" : "#56dfbf"} />
+    </mesh>)}
+  </>;
+}
+
+function App() {
+  const [characters, setCharacters] = useState<Character[]>([]);
+  const [character, setCharacter] = useState<Character | null>(null);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [project, setProject] = useState<Project | null>(null);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [deletingAnimationId, setDeletingAnimationId] = useState<string | null>(null);
+  const [motion, setMotion] = useState<Motion | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [prompt, updatePrompt] = useState("");
+  const promptChanged = useRef(false);
+  const [pinned,pin]=useState<{id:string;source_name:string}|null>(null);
+  function setPrompt(value:string) {promptChanged.current=true;pin(null);updatePrompt(value);}
+  const [boneNames, setBoneNames] = useState<string[]>([]);
+  const [rigNames, setRigNames] = useState<string[]>([]);
+  const mappedJointCount = rigNames.filter(Boolean).length;
+  const [bonesVisible, showBones] = useState(false);
+  const [constraints, setConstraints] = useState(true);
+  const [limits, setLimits] = useState<Limits>({});
+  const [draft, setDraft] = useState<{id: string; keys: PoseKey[]}>({id:"", keys:[]});
+  const keys = draft.id === motion?.id ? draft.keys : [];
+  useEffect(() => {
+    fetch(API + "/rig/limits").then(r => {
+      if (!r.ok) throw Error();
+      return r.json();
+    }).then(setLimits).catch(() => setStatus("Rig limits unavailable. Reload after starting the API."));
+  }, []);
+  const [status, setStatus] = useState("Ready");
+  const [statusKind, setStatusKind] = useState<"info" | "success" | "error">("info");
+  const training = useTraining(setStatus,setStatusKind);
+  const {trainingStatus} = training;
+  const [trainPage, setTrainPage] = useState(location.hash==="#/training");
+  const [tab,setTab] = useState("Create");
+  const [query,setQuery] = useState("");
+  const [loop,setLoop] = useState(true);
+  const [grid,setGrid] = useState(true);
+  const [focus,setFocus] = useState(false);
+  const [view,setView] = useState("Perspective");
+  const [reset,resetCamera] = useState(0);
+  const [path,setPath] = useState<PathPoint[]>([]);
+  const [pathClosed,setPathClosed] = useState(false);
+  const [pathMode,setPathMode] = useState(false);
+  const [floorY,setFloorY] = useState(0);
+  const [segments,setSegments] = useState<TimelineSegment[]>([]);
+  const [exporting,setExporting] = useState(false);
+  const [format,setFormat] = useState<"glb"|"fbx">("glb");
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [currentFrame, setCurrentFrame] = useState(0);
+  const [duration, setDuration] = useState(4);
+  const [fps, setFps] = useState(30);
+  const [motionSpeed, setMotionSpeed] = useState(1);
+  const [emotion, setEmotion] = useState("Neutral");
+  const [emotionIntensity, setEmotionIntensity] = useState(95);
+  const [style,setStyle] = useState("realistic");
+  function restoreExpression(saved:Motion) {
+    setEmotion(saved.emotion || "Neutral");
+    setEmotionIntensity(Math.round((saved.emotion_intensity ?? 1)*100));
+    setStyle(saved.style || "realistic");
+  }
+  const [bodyEnabled, setBodyEnabled] = useState(true);
+  const [faceEnabled, setFaceEnabled] = useState(true);
+  const [handsEnabled, setHandsEnabled] = useState(true);
+  const [rootMotion, setRootMotion] = useState(false);
+  const [engine,setEngine] = useState("library");
+  const gen2 = engine==="gen25" || engine==="guided" || engine==="text";
+  const useNeural = engine==="neural";
+  const [seamlessLoop, setSeamlessLoop] = useState(false);
+  const seed = 42;
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
+  const pendingThumbnails = useRef(new Set<string>());
+  async function createThumbnail(model: Character) {
+    if (model.thumbnail_url || pendingThumbnails.current.has(model.id)) return;
+    pendingThumbnails.current.add(model.id);
+    try {
+      const dataUrl = await renderCharacterThumbnail(`${API}/characters/${model.id}/model.glb`);
+      const response = await fetch(`${API}/characters/${model.id}/thumbnail`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data_url: dataUrl }),
+      });
+      if (!response.ok) throw new Error(`Thumbnail save failed (${response.status}): ${await response.text()}`);
+      setCharacters((previous) => previous.map((item) => item.id === model.id
+        ? { ...item, thumbnail_url: `${API}/characters/${model.id}/thumbnail?v=${Date.now()}` }
+        : item));
+    } catch (error) {
+      setStatus(error instanceof Error ? `Thumbnail failed: ${error.message}` : "Thumbnail generation failed.");
+      setStatusKind("error");
+    } finally {
+      pendingThumbnails.current.delete(model.id);
+    }
+  }
+
+  async function refreshProjects() {
+    const response = await fetch(`${API}/projects`);
+    if (!response.ok) throw new Error(`Project list failed (${response.status})`);
+    const data = await response.json();
+    setProjects(data.projects);
+    return data.projects as Project[];
+  }
+
+  async function refreshHistory(projectId: string) {
+    const response = await fetch(`${API}/projects/${projectId}/animations`);
+    if (!response.ok) throw new Error(`Project history failed (${response.status}): ${await response.text()}`);
+    const data = await response.json();
+    setHistory(data.animations);
+    return data.animations as HistoryItem[];
+  }
+
+  function selectModel(model: Character) {
+    setCharacter(model);
+    setMotion(null);
+    setPlaying(false);
+    setCurrentFrame(0);
+    const associatedProject = projects.find((item) => item.character_id === model.id);
+    setProject(associatedProject ?? null);
+    void createThumbnail(model);
+  }
+
+  function selectProject(selectedProject: Project) {
+    setProject(selectedProject);
+    setCharacter(characters.find((item) => item.id === selectedProject.character_id) ?? null);
+    setMotion(null);
+    setPlaying(false);
+    setCurrentFrame(0);
+  }
+
+  async function loadHistoryItem(item: HistoryItem, autoplay=true) {
+    setPlaying(false);
+    setStatus("Loading saved animation...");
+    setStatusKind("info");
+    try {
+      const response = await fetch(`${API}/animations/${item.id}`);
+      if (!response.ok) throw new Error(`Animation load failed (${response.status}): ${await response.text()}`);
+      const savedMotion = await response.json() as Motion;
+      setMotion(savedMotion);
+      setSegments(savedMotion.timeline?.segments?.map(segment => ({
+        start: segment.start,
+        end: segment.end,
+        prompt: segment.prompt,
+      })) ?? []);
+      restoreExpression(savedMotion);
+      setTab("Create");
+      setPrompt(item.prompt);
+      setCurrentFrame(0);
+      setPlaying(autoplay);
+      setStatus("Animation loaded");
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not load saved animation.");
+      setStatusKind("error");
+    }
+  }
+
+  async function deleteHistoryItem(item: HistoryItem) {
+    if (!project || deletingAnimationId) return;
+    if (!window.confirm(`انیمیشن «${item.prompt}» برای همیشه از تاریخچه حذف شود؟`)) return;
+
+    const projectId = project.id;
+    setDeletingAnimationId(item.id);
+    try {
+      const response = await fetch(`${API}/animations/${item.id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error(`Animation deletion failed (${response.status}): ${await response.text()}`);
+
+      setHistory((previous) => previous.filter((entry) => entry.id !== item.id));
+      setProjects((previous) => previous.map((entry) => entry.id === projectId
+        ? { ...entry, animation_count: Math.max(0, entry.animation_count - 1) }
+        : entry));
+      setProject((current) => current?.id === projectId
+        ? { ...current, animation_count: Math.max(0, current.animation_count - 1) }
+        : current);
+      if (motion?.id === item.id) {
+        setMotion(null);
+        setPlaying(false);
+        setCurrentFrame(0);
+        setDraft((current) => current.id === item.id ? { id: "", keys: [] } : current);
+      }
+      setStatus("Animation deleted from history.");
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Animation deletion failed.");
+      setStatusKind("error");
+    } finally {
+      setDeletingAnimationId(null);
+    }
+  }
+
+  useEffect(() => {
+    async function initializeWorkspace() {
+      try {
+        const [charactersResponse, projectsResponse] = await Promise.all([
+          fetch(`${API}/characters`),
+          fetch(`${API}/projects`),
+        ]);
+        if (!charactersResponse.ok || !projectsResponse.ok) throw new Error("Could not load models and projects.");
+        const characterData = await charactersResponse.json();
+        const projectData = await projectsResponse.json();
+        const modelList = characterData.characters as Character[];
+        const projectList = projectData.projects as Project[];
+        setCharacters(modelList);
+        setProjects(projectList);
+        if (projectList.length) {
+          setProject(projectList[0]);
+          setCharacter(modelList.find((item) => item.id === projectList[0].character_id) ?? null);
+        }
+        for (const model of modelList) {
+          if (!model.thumbnail_url) await createThumbnail(model);
+        }
+      } catch (error) {
+        setStatus(error instanceof Error ? `Workspace load failed: ${error.message}` : "Workspace load failed.");
+        setStatusKind("error");
+      }
+    }
+    void initializeWorkspace();
+  }, []);
+
+  useEffect(() => {
+    setQuery("");
+    if (!project) {
+      setHistory([]);
+      return;
+    }
+    let active = true;
+    fetch(`${API}/projects/${project.id}/animations`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`Project history failed (${response.status}): ${await response.text()}`);
+        return response.json();
+      })
+      .then(async data => {
+        if (!active) return;
+        setHistory(data.animations);
+        const first=data.animations[0];
+        if (!first) return;
+        const response=await fetch(API+"/animations/"+first.id);
+        if (!response.ok) return;
+        const latest=await response.json();
+        if (active) {
+          setMotion(current => current ?? latest);
+          if (!promptChanged.current) {
+            updatePrompt(first.prompt);
+            restoreExpression(latest);
+          }
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setStatus(error instanceof Error ? error.message : "Project history could not be loaded.");
+          setStatusKind("error");
+        }
+      });
+    return () => { active = false; };
+  }, [project?.id]);
+
+  useEffect(() => {
+    if (!motion || !playing) return;
+    const start = performance.now();
+    const initial = currentFrame;
+    let id = 0;
+    function tick(now: number) {
+      const elapsed = Math.max(0, now - start);
+      const next = initial + Math.floor(elapsed * motion!.fps * (motion!.speed ?? 1) / 1000);
+      if(!loop && next >= motion!.frame_count) {
+        setCurrentFrame(motion!.frame_count - 1);
+        setPlaying(false);
+        return;
+      }
+      setCurrentFrame(next % motion!.frame_count);
+      id = requestAnimationFrame(tick);
+    }
+    id = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(id);
+  }, [motion, playing, loop]);
+
+  function toggle() {
+    if (!motion) return;
+    if (!playing && currentFrame >= motion.frame_count-1) setCurrentFrame(0);
+    setPlaying(v=>!v);
+  }
+
+  useEffect(()=>{
+    const route=()=>{
+      setTrainPage(location.hash==="#/training");
+      setPlaying(false);
+      setFocus(false);
+    };
+    window.addEventListener("hashchange",route);
+    return ()=>window.removeEventListener("hashchange",route);
+  },[]);
+
+  useEffect(()=>{
+    function key(e:KeyboardEvent) {
+      if (trainPage || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key==="Escape") setFocus(false);
+      if ((e.target as HTMLElement)?.closest("input,textarea,select,button,summary,[contenteditable]") || !motion) return;
+      if (e.code==="Space") { e.preventDefault(); toggle(); }
+      if (e.key==="ArrowLeft") seek(Math.max(0,currentFrame-1));
+      if (e.key==="ArrowRight") seek(Math.min(motion.frame_count-1,currentFrame+1));
+    }
+    window.addEventListener("keydown",key);
+    return ()=>window.removeEventListener("keydown",key);
+  },[trainPage,motion,playing,currentFrame]);
+
+  async function download() {
+    if(!motion || !glbUrl || keys.length) return;
+    setExporting(true);
+    setStatus(format==="fbx" ? "Preparing FBX with local Blender…" : "Baking animation tracks…");
+    setStatusKind("info");
+    try {
+      const {exportMotion}=await import("./exportMotion");
+      const tracks=await exportMotion(glbUrl,motion,format,API);
+      setStatus(format==="glb" ? "Animated GLB ready · "+tracks+" tracks" : "Animated FBX ready");
+      setStatusKind("success");
+    } catch (e) {
+      setStatus(String(e));
+      setStatusKind("error");
+    } finally {setExporting(false);}
+  }
+
+
+  function seek(frame: number) {
+    setPlaying(false);
+    setCurrentFrame(frame);
+  }
+
+  async function savePose() {
+    if (!motion || !project || !keys.length) return;
+    setIsGenerating(true);
+    setPlaying(false);
+    try {
+      const response = await fetch(API + "/animations/" + motion.id + "/pose", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({keys, constraints}),
+      });
+      if (!response.ok) throw Error(await response.text());
+      const copy = await response.json() as Motion;
+      setMotion(copy);
+      setProjects(list=>list.map(p=>p.id===project.id ? {...p, animation_count:p.animation_count+1} : p));
+      setDraft({id:copy.id, keys:[]});
+      setStatus("Saved pose edits as a new animation.");
+      setStatusKind("success");
+      await refreshHistory(project.id);
+    } catch (e) {
+      setStatus(String(e));
+      setStatusKind("error");
+    } finally { setIsGenerating(false); }
+  }
+
+  async function upload(event: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? []);
+    const file = files.find((item) => item.name.toLowerCase().endsWith(".glb"));
+    if (!file) return;
+    setStatus("Importing character...");
+    setStatusKind("info");
+    const form = new FormData();
+    form.append("file", file);
+    files.filter((item) => item !== file).forEach((asset) => {
+      form.append("assets", asset, asset.webkitRelativePath || asset.name);
+    });
+    try {
+      const response = await fetch(`${API}/characters/import`, { method: "POST", body: form });
+      if (!response.ok) throw new Error(`Import failed (${response.status}): ${await response.text()}`);
+      const manifest = await response.json();
+      const item: Character = { id: manifest.id, name: manifest.name, manifest };
+      setCharacters((previous) => [item, ...previous]);
+      setCharacter(item);
+      setMotion(null);
+      setPlaying(false);
+      const projectList = await refreshProjects();
+      const newProject = projectList.find((entry) => entry.id === manifest.default_project_id) ??
+        projectList.find((entry) => entry.character_id === item.id);
+      setProject(newProject ?? null);
+      void createThumbnail(item);
+      setStatus(`${file.name} imported. Creating model thumbnail...`);
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Character import failed.");
+      setStatusKind("error");
+    }
+  }
+
+  async function renameModel(model: Character) {
+    const name = window.prompt("نام جدید مدل را وارد کنید:", model.name)?.trim();
+    if (!name || name === model.name) return;
+    try {
+      const response = await fetch(`${API}/characters/${model.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      if (!response.ok) throw new Error(`Rename failed (${response.status}): ${await response.text()}`);
+      setCharacters((previous) => previous.map((item) => item.id === model.id ? { ...item, name } : item));
+      setCharacter((current) => current?.id === model.id ? { ...current, name } : current);
+      const projectList = await refreshProjects();
+      if (project?.character_id === model.id) {
+        setProjects(projectList);
+        setProject(projectList.find((item) => item.id === project.id) ?? null);
+      }
+      setStatus("Model renamed.");
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Model rename failed.");
+      setStatusKind("error");
+    }
+  }
+
+  async function deleteModel(model: Character) {
+    if (!window.confirm(`مدل «${model.name}» و تمام پروژه‌ها و تاریخچه‌های وابسته حذف شوند؟`)) return;
+    try {
+      const response = await fetch(`${API}/characters/${model.id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error(`Delete failed (${response.status}): ${await response.text()}`);
+      const remainingModels = characters.filter((item) => item.id !== model.id);
+      const remainingProjects = (await refreshProjects()).filter((item) => item.character_id !== model.id);
+      setCharacters(remainingModels);
+      if (character?.id === model.id) {
+        const nextProject = remainingProjects[0] ?? null;
+        setProject(nextProject);
+        setCharacter(remainingModels.find((item) => item.id === nextProject?.character_id) ?? null);
+        setMotion(null);
+        setPlaying(false);
+      }
+      setStatus("Model and its projects/history were deleted.");
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Model deletion failed.");
+      setStatusKind("error");
+    }
+  }
+
+  async function createProject() {
+    const name = newProjectName.trim();
+    if (!character) {
+      setStatus("Select a model before creating a project.");
+      setStatusKind("error");
+      return;
+    }
+    if (!name) {
+      setStatus("Enter a project name.");
+      setStatusKind("error");
+      return;
+    }
+    try {
+      const response = await fetch(`${API}/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, character_id: character.id }),
+      });
+      if (!response.ok) throw new Error(`Project creation failed (${response.status}): ${await response.text()}`);
+      const created = await response.json() as Project;
+      const projectList = await refreshProjects();
+      setProject(projectList.find((item) => item.id === created.id) ?? created);
+      setCreatingProject(false);
+      setNewProjectName("");
+      setMotion(null);
+      setPlaying(false);
+      setStatus("Project created.");
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Project creation failed.");
+      setStatusKind("error");
+    }
+  }
+
+  async function renameProject(item: Project) {
+    const name = window.prompt("نام جدید پروژه را وارد کنید:", item.name)?.trim();
+    if (!name || name === item.name) return;
+    try {
+      const response = await fetch(`${API}/projects/${item.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      if (!response.ok) throw new Error(`Project rename failed (${response.status}): ${await response.text()}`);
+      setProjects((previous) => previous.map((projectItem) => projectItem.id === item.id ? { ...projectItem, name } : projectItem));
+      setProject((current) => current?.id === item.id ? { ...current, name } : current);
+      setStatus("Project renamed.");
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Project rename failed.");
+      setStatusKind("error");
+    }
+  }
+
+  async function deleteProject(item: Project) {
+    if (!window.confirm(`پروژهٔ «${item.name}» و ${item.animation_count} انیمیشن ذخیره‌شدهٔ آن حذف شوند؟ مدل باقی می‌ماند.`)) return;
+    try {
+      const response = await fetch(`${API}/projects/${item.id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error(`Project deletion failed (${response.status}): ${await response.text()}`);
+      const projectList = await refreshProjects();
+      if (project?.id === item.id) {
+        const nextProject = projectList.find((entry) => entry.character_id === item.character_id) ?? null;
+        setProject(nextProject);
+        setMotion(null);
+        setPlaying(false);
+      }
+      setStatus("Project and its saved animation history were deleted.");
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Project deletion failed.");
+      setStatusKind("error");
+    }
+  }
+
+  async function generate(bind = false) {
+    if (!character) {
+      setStatus("Import or select a character before generating.");
+      setStatusKind("error");
+      return;
+    }
+    if (!project || project.character_id !== character.id) {
+      setStatus("Select or create a project for this model before generating.");
+      setStatusKind("error");
+      return;
+    }
+    if (!bind && !prompt.trim() && !segments.some(item => item.prompt.trim())) {
+      setStatus("Enter a motion prompt or add a timeline segment before generating.");
+      setStatusKind("error");
+      return;
+    }
+    const facialRequested = !bind && faceEnabled && canAnimateFace;
+    if (!bind && !bodyEnabled && !facialRequested) {
+      setStatus("Enable body animation or select a character with facial controls.");
+      setStatusKind("error");
+      return;
+    }
+
+    setIsGenerating(true);
+    setPlaying(false);
+    const source = trainingStatus?.dataset_count
+      ? "personal motion library"
+      : "procedural motion";
+    setStatus(`Generating with ${source}...`);
+    setStatusKind("info");
+    const activeSegments = bind ? [] : segments.filter(item => item.prompt.trim() && item.end > item.start);
+    const activePath = !bind && path.length > 1 ? path : [];
+    const requestDuration = activeSegments.length
+      ? Math.max(duration, ...activeSegments.map(item => item.end))
+      : duration;
+    try {
+      const response = await fetch(`${API}/animations/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          character_id: character.id,
+          project_id: project.id,
+          prompt: bind ? "Bind pose" : activeSegments.length ? activeSegments[0].prompt : pinned ? prompt : prompt.trim(),
+          clip_id: !bind && bodyEnabled && engine==='library' && !activeSegments.length ? pinned?.id : undefined,
+          bind_pose: bind, constraints,
+          duration: requestDuration,
+          fps,
+          speed: bind ? 1 : motionSpeed,
+          emotion,
+          emotion_intensity: emotionIntensity / 100,
+          style,
+          body_animation: bind || bodyEnabled,
+          facial_animation: facialRequested,
+          hand_animation: handsEnabled,
+          root_motion: rootMotion,
+          gen2: !bind && bodyEnabled && gen2 ? engine : null,
+          use_neural_model: Boolean(bodyEnabled && trainingStatus?.model_ready && useNeural),
+          seamless_loop: seamlessLoop,
+          seed,
+          path: activePath.length > 1 ? activePath : undefined,
+          path_closed: pathClosed,
+          segments: activeSegments.length ? activeSegments : undefined,
+        }),
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(`Server returned ${response.status}: ${detail}`);
+      }
+
+      const generated = await response.json() as Motion;
+      setMotion(generated);
+      setCurrentFrame(0);
+      setPlaying(!bind);
+      setStatus(generated.warnings?.[0] ?? `Generated ${generated.frame_count} frames (${generated.provider}).`);
+      setStatusKind("success");
+      setProjects((previous) => previous.map((item) => item.id === project.id
+        ? { ...item, animation_count: item.animation_count + 1 }
+        : item));
+      void refreshHistory(project.id).catch((error: unknown) => {
+        setStatus(error instanceof Error ? `Generated, but history refresh failed: ${error.message}` : "Generated, but history refresh failed.");
+        setStatusKind("error");
+      });
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Animation request failed.");
+      setStatusKind("error");
+    } finally {
+      setIsGenerating(false);
+    }
+  }
+
+  const glbUrl = useMemo(() => character ? `${API}/characters/${character.id}/model.glb` : null, [character]);
+  const facialBoneCount = character?.manifest.facial_bones?.filter((name) => /(jaw|mandible|mouth|lip|brow|cheek|tongue)/i.test(name)).length ?? 0;
+  const canAnimateFace = Boolean(
+    character?.manifest.facial_blend_shapes.length ||
+    facialBoneCount,
+  );
+  const row = motion ? poseAt(motion, currentFrame, keys, limits) : undefined;
+  const historyPanel = useMemo(() => (
+        <section className="history-panel">
+          <div className="panel-heading">Animation history <span>{history.length}</span></div>
+          <label className="search"><Search/><input placeholder="Search history" value={query} aria-label="Search history" onChange={e=>setQuery(e.target.value)}/></label>
+          {!history.length && <small>Saved animations appear here.</small>}
+          {history.length>0 && !history.some(item=>item.prompt.toLowerCase().includes(query.toLowerCase())) && <small>No matching animations.</small>}
+          {history.filter(item=>item.prompt.toLowerCase().includes(query.toLowerCase())).map(item=>
+            <div key={item.id} className="history-item-row">
+              <button className="history-item" aria-pressed={motion?.id===item.id}
+                onClick={()=>void loadHistoryItem(item)} title={item.prompt} disabled={isGenerating || deletingAnimationId !== null}>
+                <PlayCircle/><span><b dir="auto">{item.prompt}</b><small>{item.duration.toFixed(2)}s · {item.fps} FPS</small><small>{item.emotion} · {item.style}</small></span>
+              </button>
+              <button className="history-delete" aria-label={`Delete animation: ${item.prompt}`} title="Delete animation"
+                onClick={()=>void deleteHistoryItem(item)} disabled={isGenerating || deletingAnimationId !== null}>
+                <Trash2/>
+              </button>
+            </div>)}
+        </section>
+  ), [history, query, motion?.id, isGenerating, deletingAnimationId, project?.id]);
+  const providerName = motion?.provider==="gen2.5" ? "Gen 2.5" : motion?.provider==="gen2" ? "Gen 2 · Text only"
+    : motion?.provider==="gen2-guided" ? "Gen 2 · Guided"
+    : motion?.provider === "pose-editor" ? "Edited animation"
+    : motion?.provider === "bind-pose" ? "Bind pose"
+    : motion?.provider === "local-sequence"
+    ? motion.timeline?.actions?.join(" → ") ?? "Stand → Sit → Drink"
+    : motion?.provider === "local-neural"
+    ? "Personal Local Neural Model"
+    : motion?.provider === "local-library"
+      ? "Personal Motion Library"
+      : !motion && trainingStatus?.dataset_count
+        ? "Personal Motion Library"
+        : "Procedural Animation";
+  const providerNote = motion?.timeline?.actions
+    ? `${motion.timeline.actions.length} clips · ${motion.duration.toFixed(2)}s`
+    : motion?.timeline
+    ? `Seated pause ${motion.timeline.pause_seconds}s · Drink at ${(motion.timeline.drink / motion.fps).toFixed(2)}s · Total ${motion.duration.toFixed(2)}s`
+    : motion?.provider === "local-neural"
+    ? "Trained locally · no cloud"
+    : motion?.provider === "local-library" || (!motion && trainingStatus?.dataset_count)
+      ? "Imported FBX clips · local"
+      : "Implemented · deterministic";
+
+  return (
+    <div className="app">
+      <header className="top">
+        <div className="brand"><svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="none">
+          <path d="M2 25 10 7h6L8 25zM12 25 20 7h6l-8 18zm10 0 5-11 4 11z" fill="currentColor"/></svg>
+          MotionForge<span>AI</span>
+        </div>
+        <nav><a href="#/studio" aria-current={!trainPage?"page":undefined}><Film/>Animation studio</a>
+        <a href="#/training" aria-current={trainPage?"page":undefined}><Cpu/>AI training</a></nav>
+        <div className="top-actions">
+          <span className="chip"><i className={trainingStatus?.model_ready || trainingStatus?.gen2?.ready?"online":""}/>{trainingStatus?.model_ready || trainingStatus?.gen2?.ready?"Model ready":trainingStatus?.status??"Connecting"}</span>
+          {!trainPage && <div className="export-actions">
+            <select aria-label="Export format" value={format} disabled={exporting}
+              onChange={event=>setFormat(event.target.value==="fbx"?"fbx":"glb")}>
+              <option value="glb">GLB</option>
+              <option value="fbx" disabled={!trainingStatus?.blender_available}>
+                {trainingStatus?.blender_available?"FBX":"FBX · requires Blender"}
+              </option>
+            </select>
+            <button className="primary" disabled={!motion || exporting || isGenerating || !!keys.length || (format==="fbx" && !trainingStatus?.blender_available)}
+              title={keys.length?"Save your pose edits first":"Download the current animation"} onClick={download}>
+              {exporting?<LoaderCircle className="spin"/>:<Download/>}{exporting?"Exporting…":"Export "+format.toUpperCase()}</button>
+          </div>}
+        </div>
+      </header>
+      {trainPage ? <TrainingPage tools={training} tryClip={clip=>{
+        setPrompt(clip.label);pin(clip);setEngine("library");setBodyEnabled(true);setTab("Create");
+        setStatus("Clip label added to the motion prompt");setStatusKind("info");location.hash="/studio";
+      }}/> : <div className={focus?"workspace focus":"workspace"}>
+      <aside className="left-panel">
+        <div className="panel-heading"><span>Characters</span></div>
+        <label className="upload">
+          <Upload size={16} /> Import character
+          <input type="file" accept=".glb,.png,.jpg,.jpeg,.webp,.ktx2,.bin" multiple onChange={upload} />
+        </label>
+        <div className="character-list">
+          {characters.map((item) => (
+            <div key={item.id} className={character?.id === item.id ? "character-card selected" : "character-card"}>
+              <button className="character-select" onClick={() => selectModel(item)} title={`Select ${item.name}`}>
+                <div className="character-thumb">
+                  {item.thumbnail_url ? <img src={new URL(item.thumbnail_url,API).href} alt={`${item.name} preview`} /> : <Box />}
+                </div>
+                <div className="character-info">
+                  <b>{item.name}</b>
+                  <span>{item.manifest.skeleton?.bone_count ? (item.manifest.facial_blend_shapes.length || item.manifest.facial_bones?.some((name) => /(jaw|mandible|mouth|lip|brow|cheek|tongue)/i.test(name)) ? "fully rigged" : "body rigged") : "unrigged"}</span>
+                </div>
+              </button>
+              <div className="item-actions">
+                <button title="Rename model" aria-label={`Rename ${item.name}`} onClick={() => void renameModel(item)}><Pencil size={13} /></button>
+                <button title="Delete model" aria-label={`Delete ${item.name}`} onClick={() => void deleteModel(item)}><Trash2 size={13} /></button>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="project-heading">
+          <div className="panel-heading">Projects</div>
+          <button title="Create project for selected model" aria-label="Create project" disabled={!character} onClick={() => {
+            setCreatingProject((value) => !value);
+            setNewProjectName(character ? `${character.name.replace(/\.[^.]+$/, "")} project` : "");
+          }}><Plus size={15} /></button>
+        </div>
+        {creatingProject && (
+          <div className="new-project-form">
+            <input aria-label="New project name" value={newProjectName} onChange={(event) => setNewProjectName(event.target.value)} onKeyDown={(event) => {
+              if (event.key === "Enter") void createProject();
+            }} placeholder="Project name" />
+            <button onClick={() => void createProject()}>Create</button>
+          </div>
+        )}
+        <div className="project-list">
+          {projects.map((item) => (
+            <div key={item.id} className={project?.id === item.id ? "project-card selected" : "project-card"}>
+              <button className="project-select" onClick={() => selectProject(item)} title={`Open ${item.name}`}>
+                <FolderOpen size={16} />
+                <span><b>{item.name}</b><small>{item.character_name} · {item.animation_count} animations</small></span>
+              </button>
+              <div className="item-actions">
+                <button title="Rename project" aria-label={`Rename project ${item.name}`} onClick={() => void renameProject(item)}><Pencil size={13} /></button>
+                <button title="Delete project and its history" aria-label={`Delete project ${item.name}`} onClick={() => void deleteProject(item)}><Trash2 size={13} /></button>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {historyPanel}
+      </aside>
+      <main className="center">
+        <div className="viewport">
+          <div className="view-tools">
+            <select aria-label="Camera angle" value={view} onChange={e=>setView(e.target.value)}>
+              {["Perspective","Front","Side"].map(v=><option key={v}>{v}</option>)}
+            </select>
+            <div>
+              <button title="Draw motion path" aria-pressed={pathMode} onClick={()=>{
+                setPathMode(!pathMode); setPlaying(false);
+              }}><Waypoints/></button>
+              <button title="Floor grid" aria-pressed={grid} onClick={()=>setGrid(!grid)}><Grid3x3/></button>
+              <button title="Show skeleton" disabled={!boneNames.length} aria-pressed={bonesVisible} onClick={()=>showBones(!bonesVisible)}><Bone/></button>
+              <button title="Reset camera" disabled={!glbUrl} onClick={()=>resetCamera(v=>v+1)}><RotateCcw/></button>
+              <button title={focus?"Exit focus mode":"Focus mode"} onClick={()=>setFocus(!focus)}>{focus?<Minimize/>:<Maximize/>}</button>
+            </div>
+          </div>
+          <div className="view-caption">{character && <><Box/>{character.name} <span>· {character.manifest.skeleton?.bone_count??0} bones</span></>}</div>
+          {pathMode && <div className="path-tools">
+            <span><Waypoints/>Click the floor to add waypoints</span>
+            <label><input type="checkbox" checked={pathClosed} onChange={e=>setPathClosed(e.target.checked)}/> Loop</label>
+            <button title="Undo last waypoint" disabled={!path.length} onClick={()=>setPath(path.slice(0,-1))}><Undo2/>Undo</button>
+            <button title="Clear motion path" disabled={!path.length} onClick={()=>setPath([])}><Trash2/>Clear</button>
+            <button className="primary" onClick={()=>setPathMode(false)}>Done</button>
+          </div>}
+          <Canvas frameloop={playing?"always":"demand"} camera={{ position: [3, 2, 4], fov: 45 }}>
+            <hemisphereLight args={["#ffffff","#a2b3c9",1.3]} />
+            <ambientLight intensity={1.2} />
+            <directionalLight position={[4, 8, 6]} intensity={2} castShadow />
+            {glbUrl && grid && <CharacterFloorGrid url={glbUrl} onFloor={setFloorY} />}
+            {glbUrl && <CharacterModel
+              url={glbUrl}
+              motion={motion}
+              row={row} index={currentFrame} bonesVisible={bonesVisible}
+              onBones={setBoneNames}
+              onRigCoverage={setRigNames}
+            />}
+            {glbUrl && <CameraFit url={glbUrl} angle={view==="Perspective" && motion?.lounge ? "Lounge" : motion?.fridge && view==="Perspective" ? "Kitchen" : view} reset={reset} />}
+            <PathEditor points={path} floorY={floorY} active={pathMode} closed={pathClosed}
+              onAdd={point=>setPath(current=>[...current, point])} />
+            <OrbitControls makeDefault enabled={!pathMode} enableDamping dampingFactor={.15} />
+          </Canvas>
+          {!glbUrl && <div className="viewport-empty"><FolderOpen /><b>Import a GLB character</b><span>Preview and animation appear here</span></div>}
+        </div>
+
+        <Timeline motion={motion} frame={currentFrame} playing={playing} toggle={toggle} seek={seek} loop={loop} repeat={()=>setLoop(!loop)} keys={keys}
+          segments={segments} setSegments={setSegments} span={duration}/>
+      </main>
+      <aside className="right-panel">
+        <div className="tabs">{["Create","Pose editor"].map(t=>
+          <button key={t} aria-pressed={tab===t} onClick={()=>{setTab(t);if(t!=="Create")setPlaying(false)}}>
+            {t==="Create"?<WandSparkles/>:<Bone/>}{t}</button>)}</div>
+        {tab==="Pose editor"?<div className="settings rig-tools">
+          <h2>Rig &amp; pose</h2>
+          <label><input type="checkbox" checked={bonesVisible} onChange={e => showBones(e.target.checked)} /> Show skeleton</label>
+          <label><input type="checkbox" checked={constraints} onChange={e => setConstraints(e.target.checked)} /> Joint limits &amp; floor on save</label>
+          <button disabled={!project || isGenerating || !boneNames.length || keys.length>0} onClick={() => generate(true)}>New bind pose</button>
+          {character && !boneNames.length && <small>No bones found. Import a skinned character.</small>}
+          {motion && row && <PosePanel names={rigNames} limits={limits} frame={currentFrame} row={row}
+            keys={keys} busy={isGenerating} seek={seek} save={savePose}
+            change={next => {setPlaying(false); setDraft({id:motion.id, keys:next});}} />}
+          {motion && <small>{motion.contacts ? "Floor lift ≤ " + (motion.contacts.max_lift_m*100).toFixed(1) + " cm · " + motion.contacts.limited_frames + " frames limited" : "No saved floor correction"}</small>}
+
+          {character && <><div className="stat"><span>Facial rig</span><strong>{canAnimateFace?"Detected":"Unavailable"}</strong></div>
+          <details><summary>Bone names ({boneNames.length})</summary><div className="bone-list">{boneNames.map((name,i)=><span key={i}>{name}</span>)}</div></details></>}
+        </div>:<>
+          <div className="settings">
+            <label className="prompt-title" htmlFor="prompt">Motion prompt</label>
+            {pinned && engine==="library" && bodyEnabled && <small>Selected clip · {pinned.source_name} <button onClick={()=>pin(null)}>Unlink</button></small>}
+            <textarea id="prompt" dir="auto" placeholder="Describe an action or a sequence…" value={prompt} onChange={e=>setPrompt(e.target.value)}/>
+            <div className="presets">{QUICK_ACTIONS.map(action=>
+              <button key={action.label} onClick={()=>setPrompt(/\bthen\s*$/i.test(prompt)?prompt.trim()+" "+action.prompt:action.prompt)}>{action.label}</button>)}
+              <button onClick={()=>setPrompt(/\bthen\s*$/i.test(prompt)?prompt.trim()+" Wave":prompt.trim()?prompt.trim()+" then Wave":"Wave")}>Wave</button>
+              <button disabled={!prompt.trim() || /\bthen\s*$/i.test(prompt)} title="Add the next action" onClick={()=>{setPrompt(prompt.trim()+" then "); document.getElementById("prompt")?.focus();}}><Plus/>Then</button>
+            </div>
+            <div className="divider"/>
+            <h2><SlidersHorizontal/> Generation settings</h2>
+            <label className="field-label">Motion source
+              <select aria-label="Motion source" value={engine} disabled={!bodyEnabled} onChange={e=>setEngine(e.target.value)}>
+                <option value="library">Library + procedural fallback</option>
+                <option disabled={!trainingStatus?.gen25?.ready} value="gen25">Gen 2.5 · Adaptive</option>
+                <option disabled={!trainingStatus?.gen2?.ready} value="guided">Gen 2 · Guided</option>
+                <option disabled={!trainingStatus?.gen2?.ready} value="text">Gen 2 · Text only</option>
+                <option disabled={!trainingStatus?.model_ready} value="neural">Gen 1 · Neural {trainingStatus?.model_ready?"":"· train first"}</option>
+              </select>
+            </label>
+            {gen2 && <small>{engine==="gen25" ? "Matches motion clips and refines body movement and foot contacts." : !trainingStatus?.gen2?.ready ? "Train Gen 2 on your current dataset first." : engine==="guided" ? "Transformer with 17 guide poses from each matched clip." : "Transformer from text alone. Experimental, motion may be subtle."}</small>}
+            {useNeural && /then|سپس/i.test(prompt) && <small>Sequences use local clips.</small>}
+        <div className="field-grid">
+          <label>Duration (sec)
+            <input type="number" min="0.1" max="60" step="0.1" value={duration} onChange={(event) => setDuration(Number(event.target.value))} />
+          </label>
+          <label>Frame rate
+            <select value={fps} onChange={(event) => setFps(Number(event.target.value))}>
+              <option value={24}>24 FPS</option><option value={30}>30 FPS</option><option value={60}>60 FPS</option>
+            </select>
+          </label>
+
+            </div>
+            <div className="field-grid">
+          <label>Emotion
+            <select aria-label="Emotion" value={emotion} onChange={(event) => setEmotion(event.target.value)}>
+              {["Neutral", "Angry", "Extremely angry", "Happy", "Laughing", "Evil laughter", "Sad", "Crying", "Fear", "Surprise", "Confusion", "Disgust", "Embarrassment", "Suspicion", "Excitement", "Pain", "Sleepiness"].map((item) => <option key={item} value={item}>{item}</option>)}
+            </select>
+          </label>
+          <label>Animation style
+            <select aria-label="Animation style" value={style} onChange={event=>setStyle(event.target.value)}>
+              {["Realistic","Stylized","Cartoon","Highly exaggerated","Slapstick"].map(name=>
+                <option key={name} value={name.toLowerCase()}>{name}</option>)}
+            </select>
+          </label>
+          </div>
+          {emotion!=="Neutral" && <label className="field-label">Emotion intensity · {emotionIntensity}%
+            <input className="range-input" type="range" min="0" max="100" step="1" value={emotionIntensity} onChange={(event) => setEmotionIntensity(Number(event.target.value))} />
+          </label>}
+          <small>{bodyEnabled ? (canAnimateFace && faceEnabled ? "Body and facial expression" : "Body expression only") : "Facial expression only"} · Applied on generation</small>
+          <div className="toggle-list">
+            <label><input type="checkbox" checked={bodyEnabled} onChange={(event) => setBodyEnabled(event.target.checked)} /> Body animation</label>
+            <label><input type="checkbox" checked={faceEnabled && canAnimateFace} disabled={!canAnimateFace} onChange={(event) => setFaceEnabled(event.target.checked)} /> Facial animation {!canAnimateFace && "· no face rig"}</label>
+            <label><input type="checkbox" checked={handsEnabled} onChange={(event) => setHandsEnabled(event.target.checked)} /> Hand and finger motion</label>
+            <label><input type="checkbox" checked={rootMotion} onChange={(event) => setRootMotion(event.target.checked)} /> Root motion</label>
+            <label><input type="checkbox" checked={seamlessLoop} onChange={(event) => setSeamlessLoop(event.target.checked)} /> Match first & last frames</label>
+          </div>
+            <label className="field-label">Generation speed · {motionSpeed.toFixed(1)}x
+              <input className="range-input" type="range" min="0.5" max="2.5" step="0.1" value={motionSpeed} onChange={(event) => setMotionSpeed(Number(event.target.value))} />
+            </label>
+            <label className="constraint"><input type="checkbox" checked={constraints} onChange={e=>setConstraints(e.target.checked)}/> Joint limits &amp; floor contact</label>
+            {character?.manifest.missing_external_images?.length ? <p>Missing textures: {character.manifest.missing_external_images.join(", ")}</p>:null}
+          </div>
+          <div className="create-footer">
+            {motion && motion.provider!=="bind-pose" && (motion.emotion!==emotion || motion.style!==style || (emotion!=="Neutral" && Math.round(motion.emotion_intensity*100)!==emotionIntensity)) &&
+              <small>Generate again to apply changes. Export uses the current animation.</small>}
+            {!project ? <small>Select a project to generate motion.</small> : bodyEnabled && !boneNames.length ? <small>Body animation requires a rigged character.</small> : null}
+            {keys.length>0 && <small>Save or reset changes in Pose editor first.</small>}
+            <button className="primary generate" onClick={()=>generate()} disabled={isGenerating || (bodyEnabled && ((gen2 && !(engine==="gen25" ? trainingStatus?.gen25?.ready : trainingStatus?.gen2?.ready)) || (useNeural && !trainingStatus?.model_ready))) || !project || !character || (!prompt.trim() && !segments.some(item=>item.prompt.trim())) || (bodyEnabled && !boneNames.length) || duration<.1 || duration>60 || !!keys.length || (!bodyEnabled && !(canAnimateFace && faceEnabled))}>
+              {isGenerating?<LoaderCircle className="spin"/>:<WandSparkles/>}{isGenerating?"Generating…":"Generate animation"}
+            </button>
+          </div>
+        </>}
+      </aside>
+      </div>}
+      <footer>
+        <span className={"status "+statusKind} role="status" title={status}><Activity/>{status}</span>
+        {!trainPage && motion && <span title={providerNote}><Layers3/>{providerName} · {mappedJointCount}/{motion.canonical_joints.length} mapped</span>}
+      </footer>
+    </div>
+  );
+}
+
+export default App;
+

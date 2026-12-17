@@ -1,0 +1,10 @@
+.venv/
+node_modules/
+storage/
+dist/
+__pycache__/
+*.py[cod]
+*.npz
+build/
+*.egg-info/
+frontend/*-check.png
