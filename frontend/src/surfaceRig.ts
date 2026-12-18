@@ -42,7 +42,7 @@ export function traceSurface(p:V[],edges:Graph){
  }
  drain()
  // Isolated paired eye components provide stronger landmarks than head height.
- const seen=new Set<number>(),eyes:V[]=[],isolated=new Set<number>()
+ const seen=new Set<number>(),eyes:V[]=[],isolated=new Set<number>(),eyeGroups:[number,Set<number>][]=[]
  for(const i of edges.keys()){
    if(seen.has(i)||p[i].y<.7)continue
    const group=[i];seen.add(i)
@@ -50,7 +50,9 @@ export function traceSurface(p:V[],edges:Graph){
    if(group.length<6)continue
    const box=new Box3().setFromPoints(group.map(j=>p[j]))
    const c=box.getCenter(new V()),s=box.getSize(new V())
-   if(c.y>.78&&c.y<.96&&Math.abs(c.x)<.09&&Math.abs(c.x)>.012&&s.x<.11&&s.y<.09&&s.z<.12){eyes.push(c);group.forEach(j=>isolated.add(j))}
+   if(c.y>.78&&c.y<.96&&Math.abs(c.x)<.09&&Math.abs(c.x)>.012&&s.x<.11&&s.y<.09&&s.z<.12){
+     eyes.push(c);group.forEach(j=>isolated.add(j));eyeGroups.push([Math.sign(c.x),new Set(group)])
+   }
  }
  const pairs=eyes.filter(a=>eyes.some(b=>a.x*b.x<0&&Math.abs(a.y-b.y)<.012&&Math.abs(a.z-b.z)<.025))
  const eye=pairs.length?mean(pairs.map(v=>new V(Math.abs(v.x),v.y,v.z))):null
@@ -102,7 +104,13 @@ export function traceSurface(p:V[],edges:Graph){
    const hand=ids.filter(i=>fromTip[i]<.17||dist[i]>max-.138).map(i=>p[i])
    return {shoulder,elbow,wrist,palm,hand,members,max,fromTip}
  }
- return {left:trace(1),right:trace(-1),dist,eye,isolated}
+ const eyeCenters:[V|null,V|null]=[null,null]
+ if(pairs.length){
+   for(const c of pairs)eyeCenters[c.x>0?0:1]=c
+ }else if(eye){
+   eyeCenters[0]=new V(eye.x,eye.y,eye.z);eyeCenters[1]=new V(-eye.x,eye.y,eye.z)
+ }
+ return {left:trace(1),right:trace(-1),dist,eye,eyeCenters,eyeGroups,isolated}
 }
 
 // Infer palm width in the plane normal to the hand, then fit each digit

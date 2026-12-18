@@ -3,7 +3,7 @@ import re
 import struct
 from pathlib import Path
 
-FACIAL_BONE_PATTERN = re.compile(r"(jaw|mandible|mouth|lip|brow|cheek|tongue)", re.IGNORECASE)
+FACIAL_BONE_PATTERN = re.compile(r"(face|facial|jaw|mandible|mouth|lip|brow|cheek|tongue|eye|eyelid)", re.IGNORECASE)
 FACIAL_MORPH_PATTERN = re.compile(
     r"(face|jaw|eye|eyelid|mouth|lip|brow|cheek|tongue|nose|smile|frown|blink|sneer)",
     re.IGNORECASE,

@@ -2,6 +2,7 @@ import base64
 import json
 import re
 import shutil
+import os
 import subprocess
 import uuid
 import logging
@@ -733,6 +734,52 @@ def list_characters():
     ]
     db.close()
     return {"characters": result}
+
+
+@router.put("/characters/{character_id}/model")
+async def replace_character_model(character_id: str, file: UploadFile = File(...)):
+    """Replace a local character with its client-side auto-rigged GLB."""
+    if Path(file.filename or "").suffix.lower() != ".glb":
+        raise HTTPException(400, "Only GLB character updates are supported")
+    db = SessionLocal()
+    record = db.query(CharacterRecord).filter(CharacterRecord.id == character_id).first()
+    if not record:
+        db.close()
+        raise HTTPException(404, "Character not found")
+    path = Path(record.file_path)
+    if not path.is_file():
+        db.close()
+        raise HTTPException(404, "Character model is missing")
+    temporary = path.with_name(path.stem + ".rig-update.glb")
+    try:
+        temporary.write_bytes(await file.read())
+        manifest = analyze_character(temporary)
+        if not manifest.get("skeleton", {}).get("bone_count"):
+            raise HTTPException(422, "The updated model still has no body rig")
+        manifest.update({
+            "id": record.id,
+            "name": record.name,
+            "created_at": record.created_at.isoformat() if record.created_at else datetime.utcnow().isoformat(),
+            "rig_version": datetime.utcnow().timestamp(),
+        })
+        project = db.query(ProjectRecord).filter(ProjectRecord.character_id == record.id).first()
+        if project:
+            manifest["default_project_id"] = project.id
+        os.replace(temporary, path)
+        record.source_format = "glb"
+        record.manifest_json = json.dumps(manifest)
+        record.thumbnail_path = None
+        db.commit()
+        return manifest
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(422, f"Could not update character rig: {error}") from error
+    finally:
+        temporary.unlink(missing_ok=True)
+        db.close()
 
 
 @router.patch("/characters/{character_id}")

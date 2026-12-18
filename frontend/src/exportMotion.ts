@@ -1,4 +1,3 @@
-import {facePose} from "./facePose";
 import {prepareIK} from "./ik";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -6,8 +5,9 @@ import { GLTFExporter } from "three/addons/exporters/GLTFExporter.js";
 import { retarget, normalizeRigName, type Profile } from "./rig";
 import type { Motion } from "./App";
 import { kitchen, lounge } from "./kitchen";
+import {autoFaceConfig,canonicalFace,faceBonePose,faceBones,type FaceConfig} from "./facialRig";
 
-export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx", api:string, profile?:Profile) {
+export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx", api:string, profile?:Profile, faceProfile?:FaceConfig) {
   // Load a clean bind pose. Never mutate the running viewport.
   const {scene} = await new GLTFLoader().loadAsync(url);
   scene.updateMatrixWorld(true);
@@ -28,8 +28,14 @@ export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx"
     tracks.push(new THREE.VectorKeyframeTrack(props.bottle.uuid+".position",times,positions));
     props.pose(data.frames[0]);
   }
-  const channels = motion.face_channels.map(normalizeRigName);
-  
+  const morphNames:string[]=[],boneNames:string[]=[];
+  scene.traverse(obj=>{
+    if((obj as THREE.Bone).isBone)boneNames.push(obj.name);
+    if(obj instanceof THREE.Mesh&&obj.morphTargetDictionary)morphNames.push(...Object.keys(obj.morphTargetDictionary));
+  });
+  const faceConfig=faceProfile??autoFaceConfig(faceBones(boneNames),morphNames);
+  const channelMap=motion.face_channels.map(canonicalFace);
+  const valuesAt=(frame:number)=>new Map(channelMap.flatMap((channel,k)=>channel?[[channel,motion.facial_weights[frame]?.[k]??0] as const]:[]));
   const euler = new THREE.Euler(), q = new THREE.Quaternion();
   if(motion.available_channels.body){
     const driven=[...bones,...solver.extras].filter((b):b is THREE.Bone=>!!b);
@@ -53,23 +59,37 @@ export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx"
   }
   if (motion.available_channels.facial) scene.traverse(obj=>{
     if (obj instanceof THREE.Mesh && obj.morphTargetDictionary && obj.morphTargetInfluences) {
-      const entries=Object.entries(obj.morphTargetDictionary as Record<string,number>)
-        .map(([name,j])=>[channels.indexOf(normalizeRigName(name)),j]).filter(([k])=>k>=0);
+      const entries=Object.entries(faceConfig.shapes)
+        .flatMap(([channel,target])=>target&&obj.morphTargetDictionary?.[target]!==undefined?[[channel,obj.morphTargetDictionary[target]] as const]:[]);
       if (entries.length) {
         const weights=indices.flatMap(i=>{
           const row=[...obj.morphTargetInfluences!];
-          entries.forEach(([k,j])=>row[j]=motion.facial_weights[i][k]);
+          entries.forEach(([channel,j])=>row[j]=valuesAt(i).get(channel)??0);
           return row;
         });
         tracks.push(new THREE.NumberKeyframeTrack(obj.uuid+".morphTargetInfluences",times,weights));
       }
     }
-    if (obj instanceof THREE.Bone && /jaw|mandible|^mixamorigFace/i.test(obj.name)) {
+    if ((obj as THREE.Bone).isBone && Object.values(faceConfig.bones).includes(obj.name)) {
+      const bone=obj as THREE.Bone,rest=bone.rotation.clone();
       const values=indices.flatMap(i=>{
-        euler.copy(facePose(obj.name,obj.rotation,new Map(channels.map((c,k)=>[c,motion.facial_weights[i]?.[k]??0]))));
+        const mapped=new Map(Object.entries(faceConfig.bones).filter(([,target])=>target===bone.name).map(([channel])=>[channel,valuesAt(i).get(channel)??0]));
+        euler.copy(faceBonePose(bone.name,rest,mapped,faceConfig.jawGain));
         return q.setFromEuler(euler).toArray();
       });
-      tracks.push(new THREE.QuaternionKeyframeTrack(obj.uuid+".quaternion",times,values));
+      tracks.push(new THREE.QuaternionKeyframeTrack(bone.uuid+".quaternion",times,values));
+    }
+    if((obj as THREE.Bone).isBone&&(obj.name===faceConfig.eyes.left||obj.name===faceConfig.eyes.right)){
+      const bone=obj as THREE.Bone,rest=bone.rotation.clone(),left=obj.name===faceConfig.eyes.left;
+      const values=indices.flatMap(i=>{
+        const v=valuesAt(i);
+        const x=left?((v.get("eyeLookOutLeft")??0)+(v.get("eyeLookInRight")??0)-(v.get("eyeLookInLeft")??0)-(v.get("eyeLookOutRight")??0))*.5:
+          ((v.get("eyeLookOutLeft")??0)+(v.get("eyeLookInRight")??0)-(v.get("eyeLookInLeft")??0)-(v.get("eyeLookOutRight")??0))*.5;
+        const y=((v.get("eyeLookUpLeft")??0)+(v.get("eyeLookUpRight")??0)-(v.get("eyeLookDownLeft")??0)-(v.get("eyeLookDownRight")??0))*.5;
+        euler.copy(rest);euler.y+=x*.32;euler.x-=y*.24;
+        return q.setFromEuler(euler).toArray();
+      });
+      tracks.push(new THREE.QuaternionKeyframeTrack(bone.uuid+".quaternion",times,values));
     }
   });
   if(!tracks.length) throw Error("The character has no matching animation channels.");

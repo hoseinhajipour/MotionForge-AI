@@ -100,6 +100,10 @@ function fit(points:V[],edges:Map<number,Set<number>>){
    region("Eyelid"+side,sign*.15,.465,.104,.052,3)
    region("Brow"+side,sign*.15,.56,.14,.055,3)
  }
+ for(const [i,side] of ["Left","Right"].entries()){
+   const center=surfaceFit.eyeCenters[i]?.clone()??new V((i===0?1:-1)*size*.15,neck+size*.465,surface+size*.07)
+   add("Eye"+side,5,center.clone().add(new V(0,0,-size*.025)),center)
+ }
  // Blend nearby bone segments, keeping opposite legs separate below the pelvis.
  function weights(vertices:V[]){
    // Thin, independent eye-level primitives (frames, lenses and eyeballs)
@@ -111,10 +115,14 @@ function fit(points:V[],edges:Map<number,Set<number>>){
    const segments=bones.slice(0,faceStart).map(({a,b},id)=>({id,a,d:b.clone().sub(a),score:0}))
    const v=new V(),offset=new V()
    vertices.forEach((point,i)=>{
-     if(rigid){indices[i*4]=5;weights[i*4]=1;return}
-     v.copy(point).sub(origin).divideScalar(h)
      const index=lookup.get(point)!
-     if(surfaceFit.isolated.has(index)){indices[i*4]=5;weights[i*4]=1;return}
+     const eyeIndex=surfaceFit.eyeGroups.findIndex(([,group])=>group.has(index))
+     if(eyeIndex>=0){
+       const joint=bones.findIndex(b=>b.name==="mixamorigFaceEye"+(surfaceFit.eyeGroups[eyeIndex][0]>0?"Left":"Right"))
+       if(joint>=0){indices[i*4]=joint;weights[i*4]=1;return}
+     }
+     if(rigid||surfaceFit.isolated.has(index)){indices[i*4]=5;weights[i*4]=1;return}
+     v.copy(point).sub(origin).divideScalar(h)
      const limb=traced&&(left.members.has(index)?left:right.members.has(index)?right:null)
      const distal=limb?limb.fromTip[index]:Infinity
      const reach=Math.abs(v.x)/width

@@ -1,5 +1,6 @@
-import {facePose} from "./facePose";
 import {autoRig} from "./autoRig";
+import {FacialRetarget} from "./FacialRetarget";
+import {canonicalFace,faceBonePose,faceBones,loadFaceConfig,type FaceConfig,type FacePreview} from "./facialRig";
 import {prepareIK} from "./ik";
 import {clone as cloneSkin} from "three/addons/utils/SkeletonUtils.js";
 import { PosePanel, poseAt, type PoseKey, type Limits } from "./PosePanel";
@@ -9,7 +10,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Box, Film, Cpu, Download, FolderOpen, Upload, WandSparkles, RotateCcw, Pencil, Trash2, Plus, PlayCircle,
- Grid3x3, Bone, Maximize, Minimize, Search, Layers3, SlidersHorizontal, Activity, LoaderCircle, Waypoints, Undo2 } from "lucide-react";
+ Grid3x3, Bone, Maximize, Minimize, Search, Layers3, SlidersHorizontal, Activity, LoaderCircle, Waypoints, Undo2, ScanFace, Smile } from "lucide-react";
 import {RigManager} from "./RigManager";
 import { parentMap, retarget, normalizeRigName, profileFor, type Profile } from "./rig";
 import { kitchen, lounge, type Fridge, type Lounge } from "./kitchen";
@@ -26,6 +27,8 @@ type Character = {
     skeleton?: { bone_count: number; bone_names: string[] };
     facial_blend_shapes: string[];
     facial_bones?: string[];
+    rig_version?: number;
+    created_at?: string;
     missing_external_images?: string[];
     capabilities: Record<string, boolean>;
   };
@@ -122,8 +125,9 @@ async function renderCharacterThumbnail(url: string): Promise<string> {
   return thumbnail;
 }
 
-function CharacterModel({ capture,profile, url, motion, row, index, bonesVisible, onBones, onParents, onRigCoverage }: {
+function CharacterModel({ capture,profile,faceConfig,facePreview, url, motion, row, index, bonesVisible, onBones, onParents, onRigCoverage }: {
   capture?:React.MutableRefObject<((side:string)=>number[]|undefined)|null>;profile: Profile; url: string;
+  faceConfig:FaceConfig;facePreview:FacePreview|null;
   motion: Motion | null;
   row?: number[][]; index: number; bonesVisible: boolean;
   onBones: (names: string[]) => void;
@@ -135,6 +139,7 @@ function CharacterModel({ capture,profile, url, motion, row, index, bonesVisible
 
 
   const facialRestRotations = useRef(new Map<THREE.Bone, THREE.Euler>());
+  const faceValues = useRef<Record<string,number>>({});
   const boneRestRotations = useRef(new Map<THREE.Bone, THREE.Quaternion>());
   const boneRestPositions = useRef(new Map<THREE.Bone, THREE.Vector3>());
   const scene=useMemo(()=>cloneSkin(gltf.scene),[gltf.scene]);
@@ -182,24 +187,55 @@ function CharacterModel({ capture,profile, url, motion, row, index, bonesVisible
       boneRestPositions.current.forEach((position, bone) => bone.position.copy(position));
   }, [motion, scene,solver,invalidate]);
 
-  useFrame(() => {
-    if (!motion || !motion.body_rotations.length) return;
-    if (!row) return;
-
-    if(motion.available_channels.body)solver?.apply(index,row);
-    const facialWeights = motion.facial_weights[index] ?? [];
-    const facialChannelValues = new Map(motion.face_channels.map((name, i) => [normalizeRigName(name), facialWeights[i] ?? 0]));
-    scene.traverse((object) => {
-      if (!(object instanceof THREE.Mesh) || !object.morphTargetDictionary || !object.morphTargetInfluences) return;
-      Object.entries(object.morphTargetDictionary).forEach(([name, morphIndex]) => {
-        const channelValue = facialChannelValues.get(normalizeRigName(name));
-        if (channelValue !== undefined) object.morphTargetInfluences![morphIndex] = channelValue;
-      });
+  useFrame((_,dt) => {
+    if(motion&&row&&motion.body_rotations.length&&motion.available_channels.body)solver?.apply(index,row);
+    const raw:Record<string,number>={};
+    if(motion&&motion.facial_weights.length){
+      const weights=motion.facial_weights[index]??[];
+      motion.face_channels.forEach((name,i)=>{const channel=canonicalFace(name);if(channel)raw[channel]=weights[i]??0;});
+    }
+    let gaze={x:0,y:0};
+    if(facePreview&&performance.now()-facePreview.started<facePreview.frames.length*1000/facePreview.fps){
+      const frame=Math.min(facePreview.frames.length-1,Math.floor((performance.now()-facePreview.started)*facePreview.fps/1000));
+      Object.assign(raw,facePreview.frames[frame]);gaze=facePreview.gaze;
+    }
+    if(faceConfig.mirror){
+      for(const [a,b] of [["mouthSmileLeft","mouthSmileRight"],["mouthFrownLeft","mouthFrownRight"],["eyeBlinkLeft","eyeBlinkRight"],["browDownLeft","browDownRight"],["eyeWideLeft","eyeWideRight"]] as const){
+        const value=Math.max(raw[a]??0,raw[b]??0);raw[a]=value;raw[b]=value;
+      }
+    }
+    const alpha=faceConfig.smoothing<=0?1:1-Math.exp(-dt/faceConfig.smoothing);
+    for(const channel of new Set([...Object.keys(faceValues.current),...Object.keys(raw)])){
+      faceValues.current[channel]=(faceValues.current[channel]??0)+((raw[channel]??0)-(faceValues.current[channel]??0))*alpha;
+    }
+    const values=new Map(Object.entries(faceValues.current).map(([k,v])=>[k,Math.max(0,Math.min(1.5,v*faceConfig.gain))]));
+    scene.traverse(object=>{
+      if(!(object instanceof THREE.Mesh)||!object.morphTargetDictionary||!object.morphTargetInfluences)return;
+      for(const [name,index] of Object.entries(object.morphTargetDictionary)){
+        if(canonicalFace(name))object.morphTargetInfluences[index]=0;
+      }
+      for(const [channel,target] of Object.entries(faceConfig.shapes)){
+        if(!target)continue;
+        const targetKey=normalizeRigName(target);
+        for(const [name,morphIndex] of Object.entries(object.morphTargetDictionary)){
+          if(normalizeRigName(name)===targetKey)object.morphTargetInfluences[morphIndex]=values.get(channel)??0;
+        }
+      }
     });
-
+    const byName=new Map<string,THREE.Bone>();
+    scene.traverse(object=>{if((object as THREE.Bone).isBone)byName.set(object.name,object as THREE.Bone);});
     facialRestRotations.current.forEach((rest,bone)=>{
-      if (/jaw|mandible|^mixamorigFace/i.test(bone.name)) bone.rotation.copy(facePose(bone.name,rest,facialChannelValues))
+      const local=new Map<string,number>();
+      for(const [channel,target] of Object.entries(faceConfig.bones))if(target===bone.name)local.set(channel,values.get(channel)??0);
+      bone.rotation.copy(faceBonePose(bone.name,rest,local,faceConfig.jawGain));
     });
+    for(const side of ["left","right"] as const){
+      const bone=byName.get(faceConfig.eyes[side]);if(!bone)continue;
+      const x=gaze.x||(((values.get("eyeLookOutLeft")??0)+(values.get("eyeLookInRight")??0)-(values.get("eyeLookInLeft")??0)-(values.get("eyeLookOutRight")??0))*.5);
+      const y=gaze.y||(((values.get("eyeLookUpLeft")??0)+(values.get("eyeLookUpRight")??0)-(values.get("eyeLookDownLeft")??0)-(values.get("eyeLookDownRight")??0))*.5);
+      const rest=facialRestRotations.current.get(bone);
+      if(rest){bone.rotation.y=rest.y+x*.32;bone.rotation.x=rest.x-y*.24;}
+    }
   });
 
   const props = useMemo(()=>motion?.fridge ? kitchen(motion.fridge.scale) : null,[motion?.fridge]);
@@ -298,6 +334,8 @@ function App() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [deletingAnimationId, setDeletingAnimationId] = useState<string | null>(null);
   const [motion, setMotion] = useState<Motion | null>(null);
+  const [facePreview,setFacePreviewState]=useState<FacePreview|null>(null);
+  const [faceWizard,setFaceWizard]=useState<{id:string;step:0|1|2;preparing?:boolean}|null>(null);
   const [playing, setPlaying] = useState(false);
   const [prompt, updatePrompt] = useState("");
   const promptChanged = useRef(false);
@@ -308,6 +346,20 @@ function App() {
   useEffect(()=>setTargetId(""),[character?.id]);
   const targetCharacter=characters.find(c=>c.id===targetId)??character;
   const rigId=targetCharacter?.id??"";
+  const [boneNames, setBoneNames] = useState<string[]>([]);
+  const [rigNames, setRigNames] = useState<string[]>([]);
+  const modelFaceBones=useMemo(()=>faceBones([
+    ...boneNames,...(targetCharacter?.manifest.facial_bones??[]),
+    ...(targetCharacter?.manifest.skeleton?.bone_names??[]),
+  ]),[boneNames,targetCharacter?.id,targetCharacter?.manifest]);
+  const modelFaceShapes=targetCharacter?.manifest.facial_blend_shapes??[];
+  const [faceDraft,setFaceDraft]=useState<{id:string;value:FaceConfig}|null>(null);
+  const faceConfig=useMemo(()=>faceDraft?.id===rigId?faceDraft.value:loadFaceConfig(rigId,modelFaceBones,modelFaceShapes),[faceDraft,rigId,modelFaceBones,modelFaceShapes]);
+  function updateFaceConfig(value:FaceConfig){
+    if(!rigId)return;
+    try{localStorage.setItem("motionforge.face.v1."+rigId,JSON.stringify(value));}catch{}
+    setFaceDraft({id:rigId,value});
+  }
   const compare=!!comparison&&!!motion&&!motion.fridge&&!motion.lounge&&(comparison==="before"||characters.some(c=>c.id===comparison));
   const compareProfile=useMemo(()=>comparison==="before"?beforeProfile:profileFor(comparison),[comparison]);
   const targetPicker=<><label htmlFor="rig-target">Preview &amp; export on</label>
@@ -325,8 +377,6 @@ function App() {
   const [rigDraft,setRigDraft]=useState<{id:string;value:Profile}|null>(null);
   const rigProfile=useMemo(()=>rigDraft?.id===rigId?rigDraft.value:profileFor(rigId),[rigDraft,rigId]);
   const baseline=useMemo(()=>({...rigProfile,feet:false,hands:false,twist:false}),[rigProfile]);
-  const [boneNames, setBoneNames] = useState<string[]>([]);
-  const [rigNames, setRigNames] = useState<string[]>([]);
   const mappedJointCount = rigNames.filter(Boolean).length;
   const [bonesVisible, showBones] = useState(false);
   const [constraints, setConstraints] = useState(true);
@@ -421,7 +471,46 @@ function App() {
     return data.animations as HistoryItem[];
   }
 
+  async function prepareUnriggedModel(model:Character){
+    setTargetId("");
+    setCharacter(model);
+    setFaceWizard({id:model.id,step:0,preparing:true});
+    setTab("Face");
+    setStatus("Building the body rig and detecting facial controls…");
+    setStatusKind("info");
+    try{
+      const source=await fetch(API+"/characters/"+model.id+"/model.glb",{cache:"no-store"});
+      if(!source.ok)throw Error("Could not read the selected character.");
+      const raw=await source.arrayBuffer(),rigged=autoRig(raw);
+      if(rigged===raw)throw Error("The selected character is not an unskinned GLB mesh.");
+      const form=new FormData();
+      form.append("file",new File([rigged],model.name,{type:"model/gltf-binary"}));
+      const response=await fetch(API+"/characters/"+model.id+"/model",{method:"PUT",body:form});
+      if(!response.ok)throw Error((await response.text()).slice(0,400));
+      const manifest=await response.json();
+      const updated={...model,manifest};
+      setCharacters(current=>current.map(item=>item.id===model.id?updated:item));
+      setCharacter(updated);
+      setFaceDraft(null);
+      setFaceWizard({id:model.id,step:0});
+      setProject(current=>current?.character_id===model.id?{...current,name:model.name}:current);
+      await refreshProjects();
+      void createThumbnail(updated);
+      setStatus("Body rig created. Facial controls were detected automatically.");
+      setStatusKind("success");
+    }catch(error){
+      setFaceWizard(null);
+      setStatus(error instanceof Error?error.message:"Automatic rigging failed.");
+      setStatusKind("error");
+    }
+  }
+
   function selectModel(model: Character) {
+    if(!model.manifest.skeleton?.bone_count&&!(model.manifest.bone_count??0)){
+      void prepareUnriggedModel(model);
+      return;
+    }
+    setFaceWizard(null);
     setCharacter(model);
     setMotion(null);
     setPlaying(false);
@@ -433,7 +522,13 @@ function App() {
 
   function selectProject(selectedProject: Project) {
     setProject(selectedProject);
-    setCharacter(characters.find((item) => item.id === selectedProject.character_id) ?? null);
+    const model=characters.find((item) => item.id === selectedProject.character_id) ?? null;
+    if(model&&!model.manifest.skeleton?.bone_count&&!(model.manifest.bone_count??0)){
+      void prepareUnriggedModel(model);
+    }else{
+      setFaceWizard(null);
+      setCharacter(model);
+    }
     setMotion(null);
     setPlaying(false);
     setCurrentFrame(0);
@@ -515,7 +610,11 @@ function App() {
         setProjects(projectList);
         if (projectList.length) {
           setProject(projectList[0]);
-          setCharacter(modelList.find((item) => item.id === projectList[0].character_id) ?? null);
+          const initial=modelList.find((item) => item.id === projectList[0].character_id) ?? null;
+          setCharacter(initial);
+          if(initial&&!initial.manifest.skeleton?.bone_count&&!(initial.manifest.bone_count??0)){
+            void prepareUnriggedModel(initial);
+          }
         }
         for (const model of modelList) {
           if (!model.thumbnail_url) await createThumbnail(model);
@@ -621,7 +720,7 @@ function App() {
     setStatusKind("info");
     try {
       const {exportMotion}=await import("./exportMotion");
-      const tracks=await exportMotion(glbUrl,motion,format,API,rigProfile);
+      const tracks=await exportMotion(glbUrl,motion,format,API,rigProfile,faceConfig);
       setStatus(format==="glb" ? "Animated GLB ready · "+tracks+" tracks" : "Animated FBX ready");
       setStatusKind("success");
     } catch (e) {
@@ -689,6 +788,7 @@ function App() {
       void createThumbnail(item);
       setStatus(`${file.name} imported${raw===rigged?"":" with automatic body rig"}. Creating model thumbnail...`);
       setStatusKind("success");
+      if(rigged!==raw){setTab("Face");setFaceWizard({id:item.id,step:0});}
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Character import failed.");
       setStatusKind("error");
@@ -907,7 +1007,7 @@ function App() {
     }
   }
 
-  const glbUrl = rigId ? `${API}/characters/${rigId}/model.glb` : null;
+  const glbUrl = rigId ? `${API}/characters/${rigId}/model.glb?v=${encodeURIComponent(String(targetCharacter?.manifest.rig_version??targetCharacter?.manifest.created_at??""))}` : null;
   const facialBoneCount = character?.manifest.facial_bones?.filter((name) => /(jaw|mandible|mouth|lip|brow|cheek|tongue)/i.test(name)).length ?? 0;
   const canAnimateFace = Boolean(
     character?.manifest.facial_blend_shapes.length ||
@@ -1067,7 +1167,7 @@ function App() {
             <button title="Clear motion path" disabled={!path.length} onClick={()=>setPath([])}><Trash2/>Clear</button>
             <button className="primary" onClick={()=>setPathMode(false)}>Done</button>
           </div>}
-          <Canvas frameloop={playing?"always":"demand"} camera={{ position: [3, 2, 4], fov: 45 }}>
+          <Canvas frameloop={playing||!!facePreview?"always":"demand"} camera={{ position: [3, 2, 4], fov: 45 }}>
             <hemisphereLight args={["#ffffff","#a2b3c9",1.3]} />
             <ambientLight intensity={1.2} />
             <directionalLight position={[4, 8, 6]} intensity={2} castShadow />
@@ -1075,10 +1175,10 @@ function App() {
             {glbUrl&&compare&&<group position={[-.9,0,0]}><CharacterModel
               url={comparison==="before"?glbUrl:API+"/characters/"+comparison+"/model.glb"}
               profile={comparison==="before"?baseline:compareProfile}
-              motion={motion} row={row} index={currentFrame} bonesVisible={bonesVisible}
+              faceConfig={faceConfig} facePreview={facePreview} motion={motion} row={row} index={currentFrame} bonesVisible={bonesVisible}
               onBones={ignoreRig} onParents={ignoreRig} onRigCoverage={ignoreRig}/></group>}
             {glbUrl && <group position={[compare?.9:0,0,0]}><CharacterModel capture={capture}
-              url={glbUrl} profile={rigProfile}
+              url={glbUrl} profile={rigProfile} faceConfig={faceConfig} facePreview={facePreview}
               motion={motion}
               row={row} index={currentFrame} bonesVisible={bonesVisible}
               onBones={setBoneNames} onParents={setParents}
@@ -1096,10 +1196,10 @@ function App() {
           segments={segments} setSegments={setSegments} span={duration}/>
       </main>
       <aside className="right-panel">
-        <div className="tabs">{["Create","Rig Manager","Pose editor"].map(t=>
+        <div className="tabs">{["Create","Rig Manager","Face","Pose editor"].map(t=>
           <button key={t} aria-pressed={tab===t} onClick={()=>{setTab(t);if(t!=="Create")setPlaying(false)}}>
-            {t==="Create"?<WandSparkles/>:<Bone/>}{t}</button>)}</div>
-        {tab==="Rig Manager"?<RigManager motion={motion} frame={currentFrame} capture={side=>capture.current?.(side)} target={targetPicker} parents={parents} key={rigId} id={rigId} list={boneNames} profile={rigProfile} update={value=>setRigDraft({id:rigId,value})} visible={bonesVisible} show={showBones}/>:tab==="Pose editor"?<div className="settings rig-tools">
+            {t==="Create"?<WandSparkles/>:t==="Face"?<Activity/>:<Bone/>}{t}</button>)}</div>
+        {tab==="Rig Manager"?<RigManager motion={motion} frame={currentFrame} capture={side=>capture.current?.(side)} target={targetPicker} parents={parents} key={rigId} id={rigId} list={boneNames} profile={rigProfile} update={value=>setRigDraft({id:rigId,value})} visible={bonesVisible} show={showBones}/>:tab==="Face"?<FacialRetarget key={rigId} id={rigId} url={glbUrl} bones={modelFaceBones} morphs={modelFaceShapes} config={faceConfig} onChange={updateFaceConfig} onPreview={setFacePreviewState}/>:tab==="Pose editor"?<div className="settings rig-tools">
           <h2>Rig &amp; pose</h2>
           <label><input type="checkbox" checked={bonesVisible} onChange={e => showBones(e.target.checked)} /> Show skeleton</label>
           <label><input type="checkbox" checked={constraints} onChange={e => setConstraints(e.target.checked)} /> Joint limits &amp; floor on save</label>
@@ -1194,6 +1294,28 @@ function App() {
         <span className={"status "+statusKind} role="status" title={status}><Activity/>{status}</span>
         {!trainPage && motion && <span title={providerNote}><Layers3/>{providerName} · {mappedJointCount}/{motion.canonical_joints.length} mapped</span>}
       </footer>
+      {faceWizard&&faceWizard.id===character?.id&&<div className="face-wizard-backdrop">
+        <section className="face-wizard" role="dialog" aria-modal="true" aria-labelledby="face-wizard-title">
+          <header><div><ScanFace/><div><h2 id="face-wizard-title">Character setup</h2><span>{character.name}</span></div></div>
+            <button className="icon-button" aria-label="Close setup wizard" onClick={()=>setFaceWizard(null)}>×</button></header>
+          <div className="wizard-progress">{["Body rig","Face mapping","Animation test"].map((name,i)=><div className={faceWizard.step===i?"active":faceWizard.step>i?"done":""} key={name}><i>{faceWizard.step>i?"✓":i+1}</i>{name}</div>)}</div>
+          <div className="wizard-content">
+            {faceWizard.step===0?<div className="wizard-stage"><span className="wizard-icon"><Bone/></span>
+              <h3>{faceWizard.preparing?"Preparing the character":"Body rig complete"}</h3>
+              <p>{faceWizard.preparing?"Finding the skeleton and fitting skin weights…":"The humanoid body rig is ready. Face landmarks and separate eye meshes are detected automatically in the next step."}</p>
+              <div className="wizard-metrics"><span><b>{boneNames.length}</b> body, finger and face joints</span><span><b>{character.manifest.capabilities?.facial_blend_shapes?character.manifest.facial_blend_shapes.length:0}</b> source blend shapes</span></div>
+            </div>:faceWizard.step===1?<FacialRetarget key={rigId+"-wizard-map"} id={rigId} url={glbUrl} bones={modelFaceBones} morphs={modelFaceShapes} config={faceConfig} onChange={updateFaceConfig} onPreview={setFacePreviewState}/>:<div className="wizard-test">
+              <div className="wizard-test-intro"><span className="wizard-icon"><Smile/></span><div><h3>Test facial animation</h3><p>Preview emotion, eye direction and a short spoken line on the character.</p></div></div>
+              <FacialRetarget key={rigId+"-wizard-test"} id={rigId} url={glbUrl} bones={modelFaceBones} morphs={modelFaceShapes} config={faceConfig} onChange={updateFaceConfig} onPreview={setFacePreviewState} mode="test"/>
+            </div>}
+          </div>
+          <footer className="wizard-actions">
+            <button className="secondary" disabled={faceWizard.step===0||faceWizard.preparing} onClick={()=>setFaceWizard(v=>v?{...v,step:(v.step-1) as 0|1|2}:v)}>Back</button>
+            <span>Step {faceWizard.step+1} of 3</span>
+            {faceWizard.step<2?<button className="primary" disabled={!!faceWizard.preparing} onClick={()=>setFaceWizard(v=>v?{...v,step:(v.step+1) as 0|1|2}:v)}>{faceWizard.step===0?"Continue to face rig":"Run face test"}</button>:<button className="primary" onClick={()=>{setFaceWizard(null);setTab("Face");setStatus("Facial setup saved for "+character.name);setStatusKind("success");}}>Finish setup</button>}
+          </footer>
+        </section>
+      </div>}
     </div>
   );
 }
