@@ -1,0 +1,95 @@
+<script type=module>
+import * as T from 'three'
+import {GLTFLoader} from 'three/examples/jsm/loaders/GLTFLoader.js'
+import {mapBones} from './src/rig.ts'
+const scene=new T.Scene(), camera=new T.PerspectiveCamera(30,640/640,.01,80), r=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
+r.setSize(640,640);r.shadowMap.enabled=true;r.shadowMap.type=T.PCFSoftShadowMap
+scene.background=new T.Color(0xa4b6c6);scene.fog=new T.FogExp2(0xa4b6c6,.105)
+const floor=new T.Mesh(new T.PlaneGeometry(120,120),new T.MeshStandardMaterial({color:0x647d91}))
+floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;scene.add(floor)
+const grid=new T.GridHelper(60,80,0xbccddd,0xbccddd);grid.material.transparent=true;grid.material.opacity=.22;grid.position.y=.001;scene.add(grid)
+scene.add(new T.HemisphereLight(0xfffaff,0xe8c4a1,1.45))
+const sun=new T.DirectionalLight(0xfff4df,2.2);sun.position.set(3,6,4);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-6,right:6,top:6,bottom:-6});sun.shadow.normalBias=.012;scene.add(sun)
+const rim=new T.DirectionalLight(0xd5eeff,2.7);rim.position.set(-2,3,-4);scene.add(rim)
+import {prepareIK} from './src/ik.ts'
+import {defaults,joints} from './src/rig.ts'
+const canvas=document.createElement('canvas');canvas.width=1280;canvas.height=720;const ctx=canvas.getContext('2d')
+const actors=await Promise.all(['/actor.glb','/second.glb'].map(async url=>(await new GLTFLoader().loadAsync(url)).scene))
+const pos=b=>b.getWorldPosition(new T.Vector3())
+const frames=[]
+const markers=[0,1].map(()=>new T.Mesh(new T.RingGeometry(.045,.054,40),new T.MeshBasicMaterial({color:0x00ffd3,side:T.DoubleSide,depthTest:false})))
+markers.forEach(m=>{scene.add(m);m.renderOrder=10})
+const handTarget=new T.Mesh(new T.SphereGeometry(.035),new T.MeshBasicMaterial({color:0x00e2cd,wireframe:true,depthTest:false}))
+handTarget.renderOrder=11;scene.add(handTarget)
+window.setup=()=>{
+const report=[]
+for(const [i,m] of clips.entries()){
+ const actor=actors[i%2],hand=i>=2
+ actor.traverse(o=>{if(o.isMesh){o.castShadow=true;o.frustumCulled=false}})
+ const ref=prepareIK(actor,m,{...defaults,feet:false,hands:false,twist:false})
+ ref.apply(0)
+ const box=new T.Box3().setFromObject(actor,true),h=box.max.y-box.min.y
+ const wrist=ref.arms.find(a=>a.side==='right')
+ const target=pos(wrist.a).add(new T.Vector3(-.50,.36,.53).multiplyScalar(wrist.len))
+ const pins=hand?{[m.id+':right']:{point:target.toArray(),start:0,end:m.frame_count-1,weight:1}}:{}
+ const ik=prepareIK(actor,m,{...defaults,pins})
+ const stats=[]
+ for(const solver of [ref,ik]){
+  const errors=[],speed=[]
+  const prev=[null,null]
+  for(let f=0;f<m.frame_count;f++){
+   solver.apply(f)
+   if(hand)errors.push(pos(solver.arms.find(a=>a.side==='right').c).distanceTo(target))
+   else ik.feet.forEach((foot,k)=>{
+    const goal=foot.goals[f]
+    if(!goal?.flat){prev[k]=null;return}
+    const p=pos(solver.feet[k].chain.c);p.y=0
+    if(prev[k])speed.push(p.distanceTo(prev[k])*m.fps)
+    prev[k]=p
+   })
+  }
+  const values=hand?errors:speed
+  if(!values.length||!values.every(Number.isFinite))throw Error("No measurements")
+  stats.push({n:values.length,mean:100*values.reduce((a,b)=>a+b)/values.length,max:100*Math.max(...values)})
+ }
+ frames.push({actor,h,ref,ik,stats,hand,target})
+ report.push({i,h,legs:ik.scale,arms:wrist.len,stats})
+}
+return report
+}
+window.draw=(i,f)=>{
+ const {actor,h,ref,ik,stats,hand,target}=frames[i],m=clips[i]
+ actors.forEach(a=>scene.remove(a));scene.add(actor)
+ for(let j=0;j<2;j++){
+  const solver=j?ik:ref
+  solver.apply(f)
+  const center=pos(solver.hips)
+  const z=m.root_translation.at(-1)[2]*f/(m.frame_count-1)*ref.scale
+  const a=hand?-.36:-1.12,d=h*(hand?1.93:i===1?2.54:2.72)
+  const y=h*(hand?.69:i===1?.447:.45)
+  camera.position.set(d*Math.sin(a),y+.21*h,z+d*Math.cos(a));camera.lookAt(0,y,z)
+  markers.forEach((mk,k)=>{
+    const anchor=ik.feet[k].goals[f]
+    mk.visible=!hand&&!!anchor?.flat
+    if(mk.visible){mk.rotation.x=-Math.PI/2;mk.position.set(anchor.point.x,.012,anchor.point.z);mk.scale.setScalar(h*.65)}
+  })
+  handTarget.visible=hand;handTarget.position.copy(target)
+  r.render(scene,camera);ctx.drawImage(r.domElement,j*640,56)
+  ctx.fillStyle='#132838';ctx.fillRect(640*j,636,640,84)
+  ctx.fillStyle=j?'#72efd1':'#ffb26b';ctx.font='bold 20px Arial'
+  ctx.fillText(j?'AFTER   /   IK ON':'BEFORE   /   IK OFF',640*j+28,672)
+  ctx.fillStyle='#fff';ctx.font='bold 22px Arial'
+  ctx.fillText((stats[j].mean<.01?'< 0.01':stats[j].mean.toFixed(2))+(hand?' cm':' cm/s'),640*j+440,672)
+  ctx.fillStyle='#b8cfdb';ctx.font='16px Arial'
+  ctx.fillText(hand?'Mean wrist distance to the fixed target':'Mean ankle speed during ground contact',640*j+28,700)
+ }
+ ctx.fillStyle='#102234';ctx.fillRect(0,0,1280,64)
+ ctx.fillStyle='#70ebce';ctx.font='bold 19px Arial';ctx.fillText('MOTIONFORGE     /     0'+(i+1),28,40)
+ ctx.fillStyle='#fff';ctx.font='bold 24px Arial';ctx.fillText(hand?'Wrist target':'Foot planting',460,41)
+ ctx.font='18px Arial';ctx.fillText(i%2?'CHARACTER   02':'CHARACTER   01',1070,40)
+ ctx.fillStyle='#fff';ctx.fillRect(639,64,2,572)
+ ctx.fillStyle='#70ebce';ctx.fillRect(0,716,1280*(120*i+f+1)/480,4)
+ return canvas.toDataURL('image/jpeg',.95).split(',')[1]
+}
+</script>
+

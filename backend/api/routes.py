@@ -88,6 +88,8 @@ def agent_capabilities():
         },
         "available_models": {
             "library": "Clip retrieval with procedural fallback",
+            "gen5": "Simultaneous locomotion and upper-body gestures",
+            "gen4": "Standalone learned motion decoder",
             "gen3": "Local motion guide planning and contact refinement",
         },
         "player_controller_preset": [
@@ -103,6 +105,8 @@ def agent_capabilities():
 MAX_FBX_BYTES = 250 * 1024 * 1024
 LOCAL_MODEL_PATH = DATA_DIR / "local_model" / "motion_model.npz"
 GEN2_PATH = LOCAL_MODEL_PATH.with_name("gen2.npz")
+GEN5_PATH = LOCAL_MODEL_PATH.with_name("gen5.npz")
+GEN4_PATH = LOCAL_MODEL_PATH.with_name("gen4.npz")
 GEN3_PATH = LOCAL_MODEL_PATH.with_name("gen3.npz")
 
 
@@ -301,18 +305,36 @@ def local_training_status():
                               epoch=int(net["best_epoch"]), metrics=json.loads(str(net["metrics"])))
         except (ValueError, KeyError, OSError):
             info["error"]="Cannot read Gen 3 model"
-    model_ready = info["ready"]
+    standalone = {"ready":False}
+    if GEN4_PATH.is_file():
+        try:
+            from motionforge.gen4 import load
+            gen4 = load(GEN4_PATH,GEN4_PATH.stat().st_mtime_ns)
+            standalone.update(ready=True, motions=len(gen4.catalog), labels=len(gen4.groups))
+        except (OSError,ValueError,KeyError):
+            standalone["error"]="Cannot read Gen 4 model"
+    composed = {"ready":False}
+    if GEN5_PATH.is_file():
+        try:
+            from motionforge.gen5 import load
+            load(GEN5_PATH,GEN5_PATH.stat().st_mtime_ns)
+            composed["ready"]=True
+        except (OSError,ValueError,KeyError):
+            composed["error"]="Cannot read Gen 5 model"
+    model_ready = info["ready"] or standalone["ready"] or composed["ready"]
     status = "ready" if model_ready else "untrained"
     if state and state.status in ("training","failed"):
         status = state.status
     return {
+        "gen5":composed,
+        "gen4":standalone,
         "gen3":info,
         "status": status,
         "progress": float(state.progress) if state else 0.0,
         "message": state.message if state else ("Gen 3 ready" if model_ready else "Train Gen 3 with local motion clips."),
         "dataset_count": len(datasets),
         "model_ready": model_ready,
-        "provider": "gen3" if model_ready else ("local-library" if datasets else "procedural"),
+        "provider": "gen4" if standalone["ready"] else "gen3" if model_ready else ("local-library" if datasets else "procedural"),
         "blender_available": find_blender() is not None,
         "training_device": info.get("metrics",{}).get("device","auto"),
     }
@@ -939,7 +961,7 @@ def _build_motion(prompt, duration, fps, *, body_animation, facial_animation, ha
                   datasets, use_neural_model, gen2, clip_id, bind_pose, exact_clip):
     """Run the local-model -> procedural pipeline for a single prompt window."""
     local_result = None
-    if body_animation and not bind_pose and (datasets or use_neural_model):
+    if body_animation and not bind_pose and (datasets or use_neural_model or gen2 in ("gen4","gen5")):
         if use_neural_model and not LOCAL_MODEL_PATH.is_file():
             raise HTTPException(409, "Train the local model first.")
         try:
@@ -954,6 +976,8 @@ def _build_motion(prompt, duration, fps, *, body_animation, facial_animation, ha
                 speed=speed,
                 exact_clip=exact_clip,
                 gen2_path=GEN2_PATH if gen2 in ("text","guided") else None,
+                gen5_path=GEN5_PATH if gen2=="gen5" else None,
+                gen4_path=GEN4_PATH if gen2=="gen4" else None, seed=seed,
                 gen3_path=GEN3_PATH if gen2=="gen3" else None,
                 guided=gen2 == "guided",
                 seamless_loop=seamless_loop,
@@ -996,9 +1020,9 @@ def _build_motion(prompt, duration, fps, *, body_animation, facial_animation, ha
 
 
 def _generate_single(request, datasets, facial_enabled):
-    checkpoint = GEN3_PATH if request.gen2=="gen3" else GEN2_PATH
-    if request.gen2 and (request.clip_id or request.use_neural_model or not checkpoint.is_file() or not datasets):
-        raise HTTPException(409, "Choose Gen 3 alone and train it on the current dataset first.")
+    checkpoint = GEN5_PATH if request.gen2=="gen5" else GEN4_PATH if request.gen2=="gen4" else GEN3_PATH
+    if request.gen2 and (request.clip_id or request.use_neural_model or not checkpoint.is_file() or (request.gen2 not in ("gen4","gen5") and not datasets)):
+        raise HTTPException(409, "Select one available motion model.")
     if request.clip_id:
         datasets = [item for item in datasets if item["id"] == request.clip_id]
         if not datasets or request.prompt != datasets[0]["label"] or request.use_neural_model:
@@ -1075,7 +1099,7 @@ def _generate_segmented(request, datasets, facial_enabled):
     }
     if has_contacts:
         motion["contact_probability"] = probabilities
-    return motion, "gen3" if has_contacts else "timeline", timeline, None, request.fps
+    return motion, request.gen2 if request.gen2 in ("gen4","gen5") else "gen3" if has_contacts else "timeline", timeline, None, request.fps
 
 
 @router.post("/animations/generate")
@@ -1105,7 +1129,7 @@ def generate_animation(request: GenerateRequest):
     manifest = json.loads(character.manifest_json)
     facial_available = has_facial_animation_data(manifest)
     facial_enabled = request.facial_animation and facial_available
-    dataset_records = db.query(MotionDatasetRecord).order_by(MotionDatasetRecord.created_at.asc()).all()
+    dataset_records = [] if request.gen2 in ("gen4","gen5") else db.query(MotionDatasetRecord).order_by(MotionDatasetRecord.created_at.asc()).all()
     datasets = _dataset_payload(dataset_records)
 
     try:
@@ -1174,6 +1198,8 @@ def generate_animation(request: GenerateRequest):
     }
     if path_meta:
         metadata["path"] = path_meta
+    if metadata["provider"] == "gen3":
+        metadata["dataset_signature"] = dataset_signature(datasets)
     return _save_motion(db, character, motion, metadata, request.constraints and request.body_animation)
 
 
@@ -1214,6 +1240,14 @@ def _save_motion(db, character, motion, metadata, constraints):
         from animation.fridge import bake
         metadata["fridge"] = bake(motion, Path(character.file_path), plan["starts"])
     if metadata["provider"] == "gen3":
+        if not metadata.get("parent_id") and not metadata.get("path"):
+            from backend.services.gen3 import load, learned_pose
+            model = load(GEN3_PATH,GEN3_PATH.stat().st_mtime_ns,metadata["dataset_signature"])
+            if hasattr(model,"pose_head"):
+                learned_pose(model,motion,plan,metadata["fps"],Path(character.file_path))
+            else:
+                from backend.services.gen3_pose import articulate
+                articulate(motion, Path(character.file_path), plan, metadata["fps"])
         if not metadata.get("path") and (plan.get("seated_tv") or "Watching TV" in plan.get("actions",[])):
             from animation.lounge import bake
             metadata["lounge"] = bake(motion,Path(character.file_path),plan)
@@ -1393,6 +1427,6 @@ def health():
     return {
         "status": "ok",
         "procedural_provider": "implemented",
-        "neural_provider": "gen3" if training["model_ready"] else "not-trained",
+        "neural_provider": training["provider"] if training["model_ready"] else "not-trained",
         "local_dataset_count": training["dataset_count"],
     }

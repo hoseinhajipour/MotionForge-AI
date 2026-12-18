@@ -24,21 +24,6 @@ if(!bones){bones=mapBones(model,m.canonical_joints);rest=bones.map(b=>b?.quatern
 bones.forEach((b,j)=>{if(b)b.quaternion.copy(rest[j]).multiply(new T.Quaternion().setFromEuler(new T.Euler(...m.body_rotations[f][j].slice(0,3))))})
 const inv=hip.parent.matrixWorld.clone().invert();hip.position.copy(origin).add(root.clone().applyMatrix4(inv).sub(new T.Vector3().applyMatrix4(inv)))
 model.updateMatrixWorld(true)
-const pos=b=>b.getWorldPosition(new T.Vector3())
-function aim(b,end,dir){
- const parent=b.parent.getWorldQuaternion(new T.Quaternion()).invert()
- const cur=pos(end).sub(pos(b)).normalize().applyQuaternion(parent)
- b.quaternion.premultiply(new T.Quaternion().setFromUnitVectors(cur,dir.normalize().applyQuaternion(parent)))
- b.updateMatrixWorld(true)
-}
-if(i<2)for(const side of ['left','right']){
- if(i===1&&side==='right')continue
- const joint=name=>bones[m.canonical_joints.indexOf(side+'_'+name)]
- const arm=joint('upper_arm'),elbow=joint('forearm'),hand=joint('hand'),sign=side==='left'?1:-1
- const swing=i===0?-.95*(pos(joint('foot')).z-pos(hip).z):.02*Math.sin(f*.1)
- aim(arm,elbow,new T.Vector3(sign*.14,-1,swing-.12))
- aim(elbow,hand,new T.Vector3(-sign*.06,-1,swing+.16))
-}
 const z=i===0?f*.041:0,a=[-1.02,.23,-.69][i],d=h*[2.52,2.63,3.13][i]
 camera.position.set(d*Math.sin(a),h*.73,z+d*Math.cos(a));camera.lookAt(0,h*(i===2?.69:.51),z)
 r.render(scene,camera);ctx.drawImage(r.domElement,0,0)

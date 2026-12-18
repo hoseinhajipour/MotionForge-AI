@@ -138,7 +138,7 @@ def _gen2(path, stamp, signature):
 
 def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_motion,
                           model_path: Path | None = None, speed=1.0, exact_clip=False,
-                          gen2_path=None, guided=False, seamless_loop=False, gen3_path=None):
+                          gen2_path=None, guided=False, seamless_loop=False, gen3_path=None, gen4_path=None, seed=0, gen5_path=None):
     n = max(1, int(round(duration * fps)))
     net = _gen2(gen2_path,gen2_path.stat().st_mtime_ns,dataset_signature(datasets)) if gen2_path else None
     timeline = None
@@ -148,7 +148,18 @@ def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_
         if net:
             return net.guided(labels[path], size, _read_clip(path))
         return _read_clip(path,size)
-    if gen3_path:
+    if gen5_path or gen4_path:
+        if gen5_path:
+            from motionforge.gen5 import load
+        else:
+            from motionforge.gen4 import load
+        path = gen5_path or gen4_path
+        decoder = load(path,path.stat().st_mtime_ns)
+        rotations,root,timeline = decoder.generate(prompt,duration,fps,seed,seamless_loop)
+        timeline["playback_speed"] = speed
+        n = len(root)
+        source_id = None
+    elif gen3_path:
         from .plan_gen3 import plan
         from .gen3 import refine
         rotations,root,timeline = plan(prompt,datasets,duration,fps,speed,seamless_loop)
@@ -227,6 +238,9 @@ def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_
     }
     if timeline:
         result["timeline"] = timeline
+    if gen5_path or gen4_path:
+        result["running_cycle"] = timeline["gait"]
+        return result,"gen5" if gen5_path else "gen4"
     if gen3_path:
         result["contact_probability"] = contacts
         result["running_cycle"] = timeline.get("gait",False)

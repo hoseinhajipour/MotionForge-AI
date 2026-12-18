@@ -1,0 +1,133 @@
+<script type="module">
+import * as T from "three"
+import {GLTFLoader} from "three/addons/loaders/GLTFLoader.js"
+import {GLTFExporter} from "three/addons/exporters/GLTFExporter.js"
+import {resolve,joints,detect,retarget,mapBones} from "./src/rig"
+import {exportMotion} from "./src/exportMotion"
+const tests=["Mixamo","Unity Humanoid","Unreal UE4","Unreal UE5","MetaHuman Body","Blender Rigify","Blender Meta-Rig"]
+const assert=(ok,msg)=>{if(!ok)throw Error(msg)}
+const bonesOf=s=>{let bones=[];s.traverse(o=>{if(o.isBone)bones.push(o)});return bones}
+function rename(k,t){
+ const unreal=t>=2&&t<=4,bl=t>=5
+ const prefix=t===5?"DEF-":""
+ const side=k.startsWith("left")?"L":"R"
+ const name=k.replace(/^(left|right)_/,"")
+ if(t===1)return k.split("_").map(s=>s[0].toUpperCase()+s.slice(1)).join("").replace("Forearm","LowerArm").replace("Clavicle","Shoulder").replace("Toe","Toes")
+ if(unreal){
+ const core={hips:"pelvis",spine:"spine_01",chest:"spine_02",upper_chest:t===2?"spine_03":"spine_05",neck:"neck_01",head:"head"}
+ return core[k]||({upper_arm:"upperarm",forearm:"lowerarm",upper_leg:"thigh",lower_leg:"calf",toe:"ball"}[name]||name.replace(/_(\d)$/,"_0$1"))+"_"+side.toLowerCase()
+ }
+ if(bl){
+ const core={hips:"spine",spine:"spine.001",chest:"spine.002",upper_chest:"spine.003",neck:"spine.004",head:"spine.006"}
+ return prefix+(core[k]||({clavicle:"shoulder",upper_leg:"thigh",lower_leg:"shin"}[name]||name.replace(/^(index|middle|ring|pinky)/,"f_$1").replace(/_(\d)$/,".0$1"))+"."+side)
+ }
+}
+async function fixture(t){
+ const s=(await new GLTFLoader().loadAsync("/actor.glb")).scene
+ s.updateMatrixWorld(true)
+ const bones=mapBones(s,joints)
+ if(t){
+ for(const b of bonesOf(s))b.name="extra"+b.id
+ bones.forEach((b,j)=>{if(b)b.name=rename(joints[j],t)})
+ if(t===4){const f=new T.Bone();f.name="FACIAL_C_FacialRoot";bones[6].add(f)}
+ for(const i of [9,29]){
+ const b=bones[i],q=b.parent.getWorldQuaternion(new T.Quaternion())
+ b.quaternion.premultiply(q.clone().invert().multiply(new T.Quaternion().setFromAxisAngle(new T.Vector3(0,0,1),(i===9?-1:1)*(.18+.074*t))).multiply(q))
+ }
+ s.updateMatrixWorld(true)
+ // Reorient each joint frame while preserving child positions.
+ for(const b of bones.filter(Boolean)){
+ const delta=new T.Quaternion().setFromAxisAngle(new T.Vector3(0,1,0),t*.24)
+ b.quaternion.multiply(delta)
+ for(const c of b.children){c.position.applyQuaternion(delta.clone().invert());c.quaternion.premultiply(delta.clone().invert())}
+ }
+ s.updateMatrixWorld(true)
+ s.traverse(o=>{if(o.isSkinnedMesh){
+ // Mesh starts in the source T pose. Correct the inverse bind for the new joint axes.
+ o.skeleton.bones.forEach((b,i)=>{if(bones.includes(b))o.skeleton.boneInverses[i].premultiply(new T.Matrix4().makeRotationY(-t*.24))})
+ }})
+ }
+ return s
+}
+const renderer=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
+renderer.setSize(1280,720)
+const scene=new T.Scene(),camera=new T.OrthographicCamera(-3.46,3.46,1.95,-1.95,.01,50)
+camera.position.set(0,1,10);camera.lookAt(0,1,0)
+scene.background=new T.Color(0xdce6ec)
+scene.add(new T.HemisphereLight(0xfffaff,0xdedcda,1.4))
+for(const [x,y,z,p] of [[3,5,4,2],[-2,3,-4,2.4]]){
+ const light=new T.DirectionalLight(0xffffff,p);light.position.set(x,y,z);scene.add(light)
+}
+const canvas=document.createElement("canvas");canvas.width=1280;canvas.height=720
+const ctx=canvas.getContext("2d"),actors=[]
+let exportUrl
+window.setup=async()=>{
+ for(let t=0;t<tests.length;t++){
+   const s=await fixture(t),list=bonesOf(s).map(b=>b.name),family=detect(list)
+   const solver=retarget(s,joints)
+   const count=solver.bones.filter(Boolean).length
+   console.log(t,family,count,solver.scale)
+   assert(family===tests[t]&&count>=52,"Detection "+t+" "+family+" "+count)
+   const initial=solver.bones.map(b=>b?.quaternion.clone())
+   const points=[]
+   for(let f of [0,20,47,83,115]){
+     const m=clips[0]
+     solver.bones.forEach((b,j)=>{if(b)solver.rotation(j,m.body_rotations[f][j],b.quaternion)})
+     s.updateMatrixWorld(true)
+     for(const j of [1,6,9,10,11,29,30,31,49,53])points.push(solver.bones[j].getWorldPosition(new T.Vector3()))
+   }
+   if(t){
+     const error=Math.max(...points.map((v,i)=>v.distanceTo(actors[0].points[i])))
+     console.log("position error",error)
+     assert(error<.001,"Rest correction error "+error)
+   }
+   if(t===3){
+     const fresh=await fixture(t)
+     const glb=await new GLTFExporter().parseAsync(fresh,{binary:true})
+     exportUrl=URL.createObjectURL(new Blob([glb],{type:"model/gltf-binary"}))
+   }
+   if(t===2)continue
+   const wrapper=new T.Group()
+   wrapper.add(s);scene.add(wrapper)
+   const n=actors.length
+   wrapper.position.set((n%3-1)*2.29,1.17-Math.floor(n/3)*1.75,0)
+   wrapper.scale.setScalar(.78)
+   s.traverse(o=>{if(o.isMesh){o.frustumCulled=false;o.material.color.setHex([0xe38834,0x4288ae,0,0x4288ae,0x4288ae,0x4288ae,0x4288ae][t])}})
+   actors.push({s,solver,points,family,initial})
+ }
+ const custom=resolve(["Bone_42","Hips"],{hips:"Bone_42"})
+ assert(custom.hips==="Bone_42","manual")
+ const second=(await new GLTFLoader().loadAsync("/second.glb")).scene
+ const alt=retarget(second,joints)
+ console.log("second real rig",alt.bones.filter(Boolean).length)
+ assert(alt.bones.filter(Boolean).length>=35,"second character")
+ return true
+}
+window.bake=async format=>exportMotion(exportUrl,clips[0],format,"http://127.0.0.1:18010/api")
+window.draw=(i,f)=>{
+ const intro=i===-1
+ const m=clips[intro?0:i]
+ actors.forEach(({s,solver,initial})=>{
+  if(intro){
+    const t=Math.max(0,Math.min(1,(f-23)/28))
+    solver.bones.forEach((b,j)=>{if(b)b.quaternion.copy(initial[j]).slerp(solver.rotation(j,[0,0,0],new T.Quaternion()),t*t*(3-2*t))})
+    return
+  }
+  solver.bones.forEach((b,j)=>{if(b)solver.rotation(j,m.body_rotations[f][j],b.quaternion)})
+  solver.translation(m.root_translation[f],solver.bones[1].position)
+  const [x,_,z]=m.root_translation.at(-1).map(v=>v*f/(m.frame_count-1))
+  s.position.set(-x,0,-z)
+  s.parent.rotation.y=[-.43,-.26,.15][i]
+ })
+ renderer.render(scene,camera)
+ ctx.drawImage(renderer.domElement,0,0)
+ ctx.fillStyle="#132838";ctx.fillRect(0,0,1280,64)
+ ctx.fillStyle="#ffae57";ctx.font="bold 18px Arial";ctx.fillText("MOTIONFORGE    /    RIG MANAGER",30,39)
+ ctx.fillStyle="#fff";ctx.font="bold 23px Arial";ctx.fillText(intro?(f<23?"Original bind poses":"Rest pose alignment"):["01   Walk + wave","02   Backward + salute","03   Sidestep + cheer"][i],480,40)
+ ctx.font="16px Arial";ctx.fillText("Orange: source    /    Blue: test rigs",990,39)
+ ctx.fillStyle="#132838";ctx.font="bold 19px Arial";ctx.textAlign="center"
+ actors.forEach(({family},n)=>ctx.fillText(family,216+n%3*423,350+Math.floor(n/3)*324))
+ ctx.textAlign="left";ctx.fillStyle="#ffae57";ctx.fillRect(0,714,1280*(intro?f+1:60+120*i+f+1)/420,6)
+ return canvas.toDataURL("image/jpeg",.96).split(",")[1]
+}
+</script>

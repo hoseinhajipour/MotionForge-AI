@@ -1,15 +1,17 @@
+import {prepareIK} from "./ik";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { GLTFExporter } from "three/addons/exporters/GLTFExporter.js";
-import { mapBones, normalizeRigName } from "./rig";
+import { retarget, normalizeRigName, type Profile } from "./rig";
 import type { Motion } from "./App";
 import { kitchen, lounge } from "./kitchen";
 
-export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx", api:string) {
+export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx", api:string, profile?:Profile) {
   // Load a clean bind pose. Never mutate the running viewport.
   const {scene} = await new GLTFLoader().loadAsync(url);
   scene.updateMatrixWorld(true);
-  const bones = mapBones(scene,motion.canonical_joints);
+  const solver = prepareIK(scene,motion,profile);
+  const bones = solver.bones;
   const tracks: THREE.KeyframeTrack[]=[];
   const times = Array.from({length:motion.frame_count+1},(_,i)=>i/(motion.fps*(motion.speed ?? 1)));
   const indices = times.map((_,i)=>Math.min(i,motion.frame_count-1));
@@ -28,21 +30,26 @@ export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx"
   const channels = motion.face_channels.map(normalizeRigName);
   const jaw = channels.indexOf("jawopen");
   const euler = new THREE.Euler(), q = new THREE.Quaternion();
-  if (motion.available_channels.body) bones.forEach((bone,j)=>{
-    if (!bone) return;
-    const values=indices.flatMap(i=>{
-      const [x,y,z]=motion.body_rotations[i][j];
-      q.setFromEuler(euler.set(x,y,z,"XYZ")).premultiply(bone.quaternion);
-      return q.toArray();
-    });
-    tracks.push(new THREE.QuaternionKeyframeTrack(bone.uuid+".quaternion",times,values));
-    if (motion.canonical_joints[j]==="hips") {
-      const inverse = new THREE.Matrix3().setFromMatrix4(bone.parent?.matrixWorld ?? new THREE.Matrix4()).invert();
-      const translations=indices.flatMap(i=>new THREE.Vector3().fromArray(motion.root_translation[i])
-        .applyMatrix3(inverse).add(bone.position).toArray());
-      tracks.push(new THREE.VectorKeyframeTrack(bone.uuid+".position",times,translations));
+  if(motion.available_channels.body){
+    const driven=[...bones,...solver.extras].filter((b):b is THREE.Bone=>!!b);
+    const rest=driven.map(b=>b.quaternion.clone());
+    const hips=bones[motion.canonical_joints.indexOf("hips")],origin=hips?.position.clone();
+    const values=driven.map(()=>[] as number[]),translations:number[]=[];
+    for(const i of indices){
+      solver.apply(i);
+      driven.forEach((b,j)=>values[j].push(...b.quaternion.toArray()));
+      if(hips)translations.push(...hips.position.toArray());
     }
-  });
+    driven.forEach((b,j)=>{
+      b.quaternion.copy(rest[j]);
+      tracks.push(new THREE.QuaternionKeyframeTrack(b.uuid+".quaternion",times,values[j]));
+    });
+    if(hips&&origin){
+      hips.position.copy(origin);
+      tracks.push(new THREE.VectorKeyframeTrack(hips.uuid+".position",times,translations));
+    }
+    scene.updateMatrixWorld(true);
+  }
   if (motion.available_channels.facial) scene.traverse(obj=>{
     if (obj instanceof THREE.Mesh && obj.morphTargetDictionary && obj.morphTargetInfluences) {
       const entries=Object.entries(obj.morphTargetDictionary as Record<string,number>)

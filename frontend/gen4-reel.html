@@ -1,0 +1,36 @@
+<script type=module>
+import * as T from 'three'
+import {GLTFLoader} from 'three/examples/jsm/loaders/GLTFLoader.js'
+import {mapBones} from './src/rig.ts'
+const scene=new T.Scene(), camera=new T.PerspectiveCamera(30,16/9,.01,80), r=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
+r.setSize(1280,720);r.shadowMap.enabled=true;r.shadowMap.type=T.PCFSoftShadowMap
+scene.background=new T.Color(0xa4b6c6);scene.fog=new T.FogExp2(0xa4b6c6,.105)
+const model=(await new GLTFLoader().loadAsync('/actor.glb')).scene
+scene.add(model);model.updateMatrixWorld(true)
+model.traverse(o=>{if(o.isMesh){o.castShadow=true;o.frustumCulled=false}})
+const box=new T.Box3().setFromObject(model,true),h=box.max.y-box.min.y
+console.log(JSON.stringify(box))
+const floor=new T.Mesh(new T.PlaneGeometry(120,120),new T.MeshStandardMaterial({color:0x647d91}))
+floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;scene.add(floor)
+const grid=new T.GridHelper(60,80,0xbccddd,0xbccddd);grid.material.transparent=true;grid.material.opacity=.22;grid.position.y=.001;scene.add(grid)
+scene.add(new T.HemisphereLight(0xfffaff,0xe8c4a1,1.45))
+const sun=new T.DirectionalLight(0xfff4df,2.2);sun.position.set(3,6,4);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);Object.assign(sun.shadow.camera,{left:-6,right:6,top:6,bottom:-6});sun.shadow.normalBias=.012;scene.add(sun)
+const rim=new T.DirectionalLight(0xd5eeff,2.7);rim.position.set(-2,3,-4);scene.add(rim)
+const canvas=document.createElement('canvas');canvas.width=1280;canvas.height=720;const ctx=canvas.getContext('2d')
+let bones,rest,hip,origin
+window.draw=(i,f)=>{
+const m=clips[i],root=new T.Vector3(...m.root_translation[f])
+if(!bones){bones=mapBones(model,m.canonical_joints);rest=bones.map(b=>b?.quaternion.clone());hip=bones[m.canonical_joints.indexOf('hips')];origin=hip.position.clone()}
+bones.forEach((b,j)=>{if(b)b.quaternion.copy(rest[j]).multiply(new T.Quaternion().setFromEuler(new T.Euler(...m.body_rotations[f][j].slice(0,3))))})
+const inv=hip.parent.matrixWorld.clone().invert();hip.position.copy(origin).add(root.clone().applyMatrix4(inv).sub(new T.Vector3().applyMatrix4(inv)))
+model.updateMatrixWorld(true)
+const z=i===0?f*.041:0,a=[-1.02,.23,-.69][i],d=h*[2.52,2.63,3.13][i]
+camera.position.set(d*Math.sin(a),h*.73,z+d*Math.cos(a));camera.lookAt(0,h*(i===2?.69:.51),z)
+r.render(scene,camera);ctx.drawImage(r.domElement,0,0)
+ctx.fillStyle='#152a40';ctx.font='bold 20px Arial';ctx.fillText('MOTIONFORGE    /    GEN 4',50,58)
+ctx.font='bold 36px Arial';ctx.fillText(['01   Walk','02   Wave','03   Jump'][i],50,106)
+ctx.fillStyle='#f5fafc';ctx.fillRect(50,684,1180,3);ctx.fillStyle='#ff872d';ctx.fillRect(50,683,1180*(f+1)/m.frame_count,5)
+return canvas.toDataURL('image/jpeg',.95).split(',')[1]}
+</script>
+
+

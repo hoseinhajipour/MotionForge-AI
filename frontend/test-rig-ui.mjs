@@ -1,0 +1,26 @@
+import {chromium} from 'playwright-core'
+import assert from 'node:assert/strict'
+const b=await chromium.launch({channel:'chrome',args:['--enable-unsafe-swiftshader']})
+try{
+const p=await b.newPage({viewport:{width:1440,height:900}})
+p.on('pageerror',e=>console.log(e.message));p.on('response',r=>{if(r.status()>=400)console.log(r.status(),r.url())})
+await p.goto('http://127.0.0.1:5173/?gen3studio')
+const manager=()=>p.getByRole('button',{name:'Rig Manager'}).click()
+await manager()
+await p.waitForTimeout(1900)
+console.log((await p.locator('body').innerText()).slice(0,630))
+await p.screenshot({path:'../storage/run/manager.png'})
+const hips=p.locator('#rig-hips')
+await hips.waitFor({timeout:8000})
+const old=await hips.inputValue()
+assert(old)
+await hips.selectOption('')
+await p.getByText('Save profile',{exact:true}).click()
+await p.reload();await manager()
+await hips.waitFor()
+assert.equal(await hips.inputValue(),'')
+await p.getByText('Auto detect',{exact:true}).click()
+assert.equal(await hips.inputValue(),old)
+await p.getByText('Save profile',{exact:true}).click()
+console.log('PASS profile persistence, auto reset',old)
+}finally{await b.close()}

@@ -1,0 +1,10 @@
+{
+  "device": "cuda:0",
+  "unique_clips": 14,
+  "frames": 14179,
+  "held_frames": 262,
+  "baseline_deg": 3.6032052040100098,
+  "learned_deg": 3.202075481414795,
+  "validation": 0.009670427069067955,
+  "deployed_deg": 1.8567876914607815
+}

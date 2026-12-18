@@ -63,6 +63,12 @@ def load(path,stamp,signature):
             raise ValueError("Update Gen 3 for the current dataset.")
         model = network()
         model.load_state_dict({k:torch.from_numpy(data[k]) for k in model.state_dict()})
+        if "pose_scale" in data:
+            head = upper_head()
+            head.load_state_dict({k:torch.from_numpy(data["pose."+k]) for k in head.state_dict()})
+            # Keep the auxiliary head out of Sequential.forward.
+            object.__setattr__(model,"pose_head",head.eval().to("cuda" if torch.cuda.is_available() else "cpu"))
+            model.pose_scale = data["pose_scale"]
     return model.eval().to("cuda" if torch.cuda.is_available() else "cpu")
 
 
@@ -101,3 +107,66 @@ def refine(path,datasets,prompt,body,root,fps):
     if quality(body,adjusted,fps)["root_accel"] <= before["root_accel"]*1.02+.005:
         root[:] = adjusted
     return 1/(1+np.exp(-np.clip(out[:,-2:],-30,30)))
+
+# The upper-body head reads the frozen temporal encoder plus height and action.
+UPPER = [2,3,4,5,7,9,10,27,29,30]
+FAMILIES = {
+    "walk": ("normal walk","walking","walk","walking forward","female walk","male walk","standard walk"),
+    "wave": ("waving","wave","hand waving","waving gesture"),
+    "jump": ("jump","jump up","standing jump","jumping in place","jumping and landing in place"),
+}
+
+
+def upper_head():
+    from torch import nn
+    return nn.Sequential(nn.Linear(87,48),nn.SiLU(),nn.Linear(48,32),nn.SiLU(),
+                         nn.Linear(32,3*len(UPPER)))
+
+
+def upper_inputs(model,body,root,fps,family,rig):
+    from .gen3_pose import descriptors
+    import torch
+    base = features(body,root,fps)
+    caption = np.broadcast_to(_text_features(family),(len(body),96))
+    device = next(model.parameters()).device
+    x = torch.as_tensor(np.column_stack((base,caption)),dtype=torch.float32,device=device)
+    with torch.no_grad():
+        x = model[:-1](x.T[None])
+        extra = np.zeros((len(body),4),np.float32)
+        extra[:,0] = root[:,1]*5
+        extra[:,1+list(FAMILIES).index(family)] = 2
+        extra = np.column_stack((extra,descriptors(rig,body[:,:,:3])*3))
+        return torch.cat((x[0].T*.14,torch.as_tensor(extra,dtype=torch.float32,device=device)),dim=1)
+
+
+def learned_pose(model,motion,plan,fps,path):
+    from .gen3_pose import read_rig
+    import torch
+    from scipy.ndimage import gaussian_filter1d
+    if not hasattr(model,"pose_head") or plan.get("interaction") or plan.get("seated_tv"):
+        return
+    rig = read_rig(path)
+    if rig is None: return
+    body = motion["body_rotations"]
+    starts = list(plan.get("starts") or [0])
+    for label,a,b in zip(plan.get("actions",[]),starts,starts[1:]+[len(body)]):
+        family = next((k for k,v in FAMILIES.items() if label.lower().strip() in v),None)
+        if not family or b-a<5:
+            continue
+        with torch.inference_mode():
+            x = upper_inputs(model,body[a:b],motion["root_translation"][a:b],fps,family,rig)
+            delta = model.pose_head(x).cpu().numpy()*model.pose_scale
+        if family=="jump":
+            delta.reshape(-1,len(UPPER),3)[:,[5,6,8,9]] = 0
+        if family=="wave":
+            # Hand heights in the two nine-component rig descriptors.
+            active = [5,6] if x[:,70].mean()>x[:,79].mean() else [8,9]
+            delta.reshape(-1,len(UPPER),3)[:,active] = 0
+        delta = gaussian_filter1d(delta,max(.5,.035*fps),axis=0,mode="nearest")
+        if not np.isfinite(delta).all():
+            raise ValueError("Invalid Gen 3 pose prediction")
+        t = np.arange(b-a)
+        if a: delta *= np.minimum(1,t/(fps*.23))[:,None]
+        if b<len(body): delta *= np.minimum(1,t[::-1]/(fps*.23))[:,None]
+        base = Rotation.from_euler("XYZ",body[a:b,UPPER,:3].reshape(-1,3))
+        body[a:b,UPPER,:3] = (base*Rotation.from_rotvec(delta.reshape(-1,3))).as_euler("XYZ").reshape(b-a,-1,3)

@@ -55,3 +55,54 @@ def test_ik_keeps_route(tmp_path):
     report = constrain(motion,rig,30,preserve_trajectory=True)
     np.testing.assert_array_equal(motion["root_translation"][:,0],root[:,0])
     assert report["ik"]["left"]["after_mps"]<report["ik"]["left"]["before_mps"]
+
+
+def test_gen3_bakes_arm_swing_without_moving_feet(monkeypatch):
+    from backend.services import gen3_pose
+    nodes = []
+    def add(name, offset, parent=None):
+        i = len(nodes)
+        nodes.append(dict(name="mixamorig:"+name, translation=offset, children=[]))
+        if parent is not None:
+            nodes[parent]["children"].append(i)
+        return i
+    hips = add("hips",[0,1,0])
+    chest = hips
+    for joint in ("spine","spine1","spine2","neck"):
+        chest = add(joint,[0,.12,0],chest)
+    for side,sign in (("left",1),("right",-1)):
+        arm = add(side+"shoulder",[sign*.1,0,0],chest)
+        for joint in ("arm","forearm","hand"):
+            arm = add(side+joint,[sign*.23,0,0],arm)
+        leg = add(side+"upleg",[sign*.1,0,0],hips)
+        leg = add(side+"leg",[0,-.46,0],leg)
+        add(side+"foot",[0,-.46,0],leg)
+    monkeypatch.setattr(gen3_pose,"_read_glb_json",lambda _:dict(nodes=nodes))
+    idx = gen3_pose.J.index
+    pose = np.zeros((60,len(gen3_pose.J),6))
+    pose[:,idx("left_upper_leg"),0] = np.sin(np.arange(60)*.15)*.45
+    before = pose.copy()
+    motion = dict(body_rotations=pose,root_translation=np.zeros((60,3)))
+    gen3_pose.articulate(motion,None,dict(actions=["Normal Walk","Standing Idle"],starts=[0,40]),30)
+    assert np.isfinite(pose).all()
+    assert np.std(pose[:40,idx("chest"),1]) > .001
+    assert np.max(abs(pose[:40,idx("left_upper_arm")])) > .5
+    np.testing.assert_allclose(pose[40:],before[40:])
+    np.testing.assert_allclose(pose[:,idx("left_upper_leg")],before[:,idx("left_upper_leg")])
+
+    # Check that the learned path works independently of teacher IK.
+    torch = pytest.importorskip("torch")
+    from backend.services.gen3 import upper_head, learned_pose
+    net = network().eval()
+    head = upper_head().eval()
+    with torch.no_grad():
+        for param in head.parameters():
+            param.zero_()
+        head[-1].bias[0] = .1
+    object.__setattr__(net,"pose_head",head)
+    net.pose_scale = np.ones(30)
+    monkeypatch.setattr(gen3_pose,"articulate",lambda *args: pytest.fail("teacher ran"))
+    motion["body_rotations"] = before.copy()
+    learned_pose(net,motion,dict(actions=["Normal Walk","Standing Idle"],starts=[0,40]),30,None)
+    np.testing.assert_allclose(motion["body_rotations"][:30,2,0],.1,atol=1e-6)
+    np.testing.assert_array_equal(motion["body_rotations"][40:],before[40:])

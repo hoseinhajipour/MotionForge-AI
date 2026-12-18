@@ -1,0 +1,21 @@
+{
+  "sources": 2318,
+  "description": "Nearest full clip by mean joint angular distance in degrees, 48 normalized samples, 22 joints. No phase search.",
+  "comparisons": [
+    {
+      "prompt": "walk while waving",
+      "nearest": "Waving",
+      "degrees": 13.781738103683875
+    },
+    {
+      "prompt": "walk backward while saluting",
+      "nearest": "Orc Standing Idle",
+      "degrees": 12.123477045956593
+    },
+    {
+      "prompt": "walk left while cheering",
+      "nearest": "Cheering With Two Fists Pump",
+      "degrees": 24.933106455087724
+    }
+  ]
+}

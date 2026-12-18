@@ -69,6 +69,12 @@ def train(data,path,epochs=35):
         np.savez_compressed(candidate,**{k:v.cpu().half().numpy() for k,v in state.items()},schema=SCHEMA,
             signature=dataset_signature(data),best_epoch=selected,train_count=int(tr.sum()),
             validation_count=int(val.sum()),metrics=json.dumps(metrics))
+        rig = next((path.parents[1]/"characters").glob("*/ch01.glb"),None)
+        if rig is not None and {"normal walk","waving","jump up","standard walk","waving gesture","jumping and landing in place"} <= {d["label"].strip().lower() for d in data}:
+            from tools.fit_gen3_pose import fit
+            fitted = Path(tmp)/"fitted.npz"
+            fit(candidate,fitted,rig,data)
+            candidate = fitted
         candidate.replace(path)
     print(metrics)
 

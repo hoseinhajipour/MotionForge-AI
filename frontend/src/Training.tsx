@@ -35,6 +35,8 @@ type MixamoClip = {
 };
 
 type TrainingStatus = {
+  gen5?: {ready:boolean};
+  gen4?: {ready:boolean};
   gen3?: {can_train:boolean;ready:boolean;epoch?:number};
   gen2?: { ready:boolean; can_train:boolean; train?:number; validation?:number; epoch?:number;
     error?:string; metrics?:{test_count:number;mean_angle_deg:number;root_error_m:number} };

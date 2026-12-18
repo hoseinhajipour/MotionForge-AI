@@ -1,3 +1,5 @@
+import {prepareIK} from "./ik";
+import {clone as cloneSkin} from "three/addons/utils/SkeletonUtils.js";
 import { PosePanel, poseAt, type PoseKey, type Limits } from "./PosePanel";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Grid, Line, OrbitControls, useGLTF } from "@react-three/drei";
@@ -6,7 +8,8 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Box, Film, Cpu, Download, FolderOpen, Upload, WandSparkles, RotateCcw, Pencil, Trash2, Plus, PlayCircle,
  Grid3x3, Bone, Maximize, Minimize, Search, Layers3, SlidersHorizontal, Activity, LoaderCircle, Waypoints, Undo2 } from "lucide-react";
-import { mapBones, normalizeRigName } from "./rig";
+import {RigManager} from "./RigManager";
+import { parentMap, retarget, normalizeRigName, profileFor, type Profile } from "./rig";
 import { kitchen, lounge, type Fridge, type Lounge } from "./kitchen";
 import { Timeline, type TimelineSegment } from "./Timeline";
 import { TrainingPage, useTraining } from "./Training";
@@ -117,26 +120,31 @@ async function renderCharacterThumbnail(url: string): Promise<string> {
   return thumbnail;
 }
 
-function CharacterModel({ url, motion, row, index, bonesVisible, onBones, onRigCoverage }: {
-  url: string;
+function CharacterModel({ capture,profile, url, motion, row, index, bonesVisible, onBones, onParents, onRigCoverage }: {
+  capture?:React.MutableRefObject<((side:string)=>number[]|undefined)|null>;profile: Profile; url: string;
   motion: Motion | null;
   row?: number[][]; index: number; bonesVisible: boolean;
   onBones: (names: string[]) => void;
+  onParents:(p:Record<string,string>)=>void;
   onRigCoverage: (names: string[]) => void;
 }) {
   const gltf = useGLTF(url);
 
-  const motionEuler = useRef(new THREE.Euler());
-  const motionQuaternion = useRef(new THREE.Quaternion());
+
+
   const facialRestRotations = useRef(new Map<THREE.Bone, THREE.Euler>());
   const boneRestRotations = useRef(new Map<THREE.Bone, THREE.Quaternion>());
   const boneRestPositions = useRef(new Map<THREE.Bone, THREE.Vector3>());
-  const { scene } = gltf;
+  const scene=useMemo(()=>cloneSkin(gltf.scene),[gltf.scene]);
   const invalidate = useThree(state => state.invalidate);
   useEffect(() => {invalidate();},[invalidate,row,index,bonesVisible,motion]);
-  const mappedBones = useMemo(() => mapBones(scene, motion?.canonical_joints ?? []), [scene, motion?.canonical_joints]);
-  const hipsIndex = motion?.canonical_joints.indexOf("hips") ?? -1;
-  const hipsBone = hipsIndex >= 0 ? mappedBones[hipsIndex] : undefined;
+  const solver=useMemo(()=>motion?prepareIK(scene,motion,profile):null,[scene,motion,profile]);
+  const mappedBones=useMemo(()=>solver?.bones??[],[solver]);
+  useEffect(()=>{
+    if(!capture)return;
+    capture.current=side=>solver?.arms.find(a=>a.side===side)?.c.getWorldPosition(new THREE.Vector3()).toArray();
+    return ()=>{capture.current=null};
+  },[solver,capture]);
 
   useEffect(() => {
     const names: string[] = [];
@@ -155,55 +163,28 @@ function CharacterModel({ url, motion, row, index, bonesVisible, onBones, onRigC
       if (object instanceof THREE.SkinnedMesh) object.frustumCulled = false;
     });
     onBones(names);
+    onParents(parentMap(scene));
     return () => {
       boneRestRotations.current.forEach((v, b) => b.quaternion.copy(v));
       boneRestPositions.current.forEach((v, b) => b.position.copy(v));
     };
-  }, [scene, onBones]);
+  }, [scene, onBones,onParents]);
 
   useEffect(() => {
     onRigCoverage(mappedBones.map((bone,i) => bone && motion ? motion.canonical_joints[i] : ""));
   }, [mappedBones, motion, onRigCoverage]);
 
   useEffect(() => {
-
-    if (!motion) {
+      invalidate();
       boneRestRotations.current.forEach((rotation, bone) => bone.quaternion.copy(rotation));
       boneRestPositions.current.forEach((position, bone) => bone.position.copy(position));
-    }
-  }, [motion, scene]);
+  }, [motion, scene,solver,invalidate]);
 
   useFrame(() => {
     if (!motion || !motion.body_rotations.length) return;
     if (!row) return;
 
-    motion.canonical_joints.forEach((jointName, jointIndex) => {
-      const bone = mappedBones[jointIndex];
-      if (!bone) return;
-      const rotation = row[jointIndex];
-      const restRotation = boneRestRotations.current.get(bone);
-      if (!restRotation) return;
-      motionEuler.current.set(rotation[0], rotation[1], rotation[2], "XYZ");
-      motionQuaternion.current.setFromEuler(motionEuler.current);
-      bone.quaternion.copy(restRotation).multiply(motionQuaternion.current);
-    });
-
-    const rootTranslation = motion.root_translation[index];
-    const hipsRestPosition = hipsBone ? boneRestPositions.current.get(hipsBone) : undefined;
-    if (hipsBone && hipsRestPosition && rootTranslation) {
-      scene.updateMatrixWorld(true);
-      const worldOffset = new THREE.Vector3(rootTranslation[0], rootTranslation[1], rootTranslation[2]);
-      const parent = hipsBone.parent;
-      if (parent) {
-        const inverseParentMatrix = parent.matrixWorld.clone().invert();
-        const localOrigin = new THREE.Vector3().applyMatrix4(inverseParentMatrix);
-        const localOffset = worldOffset.clone().applyMatrix4(inverseParentMatrix).sub(localOrigin);
-        hipsBone.position.copy(hipsRestPosition).add(localOffset);
-      } else {
-        hipsBone.position.copy(hipsRestPosition).add(worldOffset);
-      }
-    }
-
+    if(motion.available_channels.body)solver?.apply(index,row);
     const facialWeights = motion.facial_weights[index] ?? [];
     const facialChannelValues = new Map(motion.face_channels.map((name, i) => [normalizeRigName(name), facialWeights[i] ?? 0]));
     scene.traverse((object) => {
@@ -238,7 +219,7 @@ function CharacterModel({ url, motion, row, index, bonesVisible, onBones, onRigC
   return <><primitive object={scene} />{room && <primitive object={room} />}{props && <primitive object={props.scene} />}{bonesVisible && <primitive object={helper} />}</>;
 }
 
-function CameraFit({url, angle, reset}: {url:string;angle:string;reset:number}) {
+function CameraFit({url, angle, reset,compare}: {url:string;angle:string;reset:number;compare:boolean}) {
   const {scene} = useGLTF(url);
   const {camera,controls,size} = useThree();
   const bounds = useMemo(()=>new THREE.Box3().setFromObject(scene),[scene]);
@@ -253,11 +234,11 @@ function CameraFit({url, angle, reset}: {url:string;angle:string;reset:number}) 
       dir.splice(0,3,-1,.21,.38);
       center.z+=.61;
     }
-    camera.position.copy(center).addScaledVector(new THREE.Vector3(...dir).normalize(),distance*(angle==="Lounge"?1.55:1));
+    camera.position.copy(center).addScaledVector(new THREE.Vector3(...dir).normalize(),distance*(compare?1.65:angle==="Lounge"?1.55:1));
     (controls.target as THREE.Vector3).copy(center);
     camera.lookAt(center);
     (controls as unknown as {update:()=>void}).update();
-  },[bounds,camera,controls,angle,reset,size.width,size.height]);
+  },[bounds,camera,controls,angle,reset,size.width,size.height,compare]);
   return null;
 }
 
@@ -305,7 +286,11 @@ function PathEditor({ points, floorY, active, closed, onAdd }: {
   </>;
 }
 
+const ignoreRig=()=>{};
+const beforeProfile:Profile={manual:{},align:true,scale:1,feet:false,hands:false,twist:false};
 function App() {
+  const capture=useRef<((side:string)=>number[]|undefined)|null>(null);
+  const [comparison,compareWith]=useState("");
   const [characters, setCharacters] = useState<Character[]>([]);
   const [character, setCharacter] = useState<Character | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -318,6 +303,28 @@ function App() {
   const promptChanged = useRef(false);
   const [pinned,pin]=useState<{id:string;source_name:string}|null>(null);
   function setPrompt(value:string) {promptChanged.current=true;pin(null);updatePrompt(value);}
+  const [targetId,setTargetId]=useState("");
+  const [parents,setParents]=useState<Record<string,string>>({});
+  useEffect(()=>setTargetId(""),[character?.id]);
+  const targetCharacter=characters.find(c=>c.id===targetId)??character;
+  const rigId=targetCharacter?.id??"";
+  const compare=!!comparison&&!!motion&&!motion.fridge&&!motion.lounge&&(comparison==="before"||characters.some(c=>c.id===comparison));
+  const compareProfile=useMemo(()=>comparison==="before"?beforeProfile:profileFor(comparison),[comparison]);
+  const targetPicker=<><label htmlFor="rig-target">Preview &amp; export on</label>
+    <select id="rig-target" value={rigId} onChange={e=>setTargetId(e.target.value)}>
+      {characters.map(c=><option key={c.id} value={c.id}>{c.name}{c.id===character?.id?" · source":""}</option>)}
+    </select>
+    <label htmlFor="compare-rig">Compare on left</label>
+    <select id="compare-rig" value={comparison} disabled={!motion||!!motion.fridge||!!motion.lounge} onChange={e=>compareWith(e.target.value)}>
+      <option value="">Off</option>
+      <option value="before">Same rig · IK off</option>
+      {characters.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
+    </select>
+    {compare&&<small>Left · reference / Right · export target</small>}
+    {rigId!==character?.id&&<small>History stays with the source character.</small>}</>;
+  const [rigDraft,setRigDraft]=useState<{id:string;value:Profile}|null>(null);
+  const rigProfile=useMemo(()=>rigDraft?.id===rigId?rigDraft.value:profileFor(rigId),[rigDraft,rigId]);
+  const baseline=useMemo(()=>({...rigProfile,feet:false,hands:false,twist:false}),[rigProfile]);
   const [boneNames, setBoneNames] = useState<string[]>([]);
   const [rigNames, setRigNames] = useState<string[]>([]);
   const mappedJointCount = rigNames.filter(Boolean).length;
@@ -368,8 +375,8 @@ function App() {
   const [faceEnabled, setFaceEnabled] = useState(true);
   const [handsEnabled, setHandsEnabled] = useState(true);
   const [rootMotion, setRootMotion] = useState(false);
-  const [engine,setEngine] = useState("gen3");
-  const gen2 = engine==="gen3";
+  const [engine,setEngine] = useState("gen4");
+  const gen2 = engine==="gen3" || engine==="gen4" || engine==="gen5";
   const useNeural = engine==="neural";
   const [seamlessLoop, setSeamlessLoop] = useState(false);
   const seed = 42;
@@ -447,7 +454,7 @@ function App() {
         prompt: segment.prompt,
       })) ?? []);
       restoreExpression(savedMotion);
-      setTab("Create");
+      setTab(current=>current==="Rig Manager"?current:"Create");
       setPrompt(item.prompt);
       setCurrentFrame(0);
       setPlaying(autoplay);
@@ -614,7 +621,7 @@ function App() {
     setStatusKind("info");
     try {
       const {exportMotion}=await import("./exportMotion");
-      const tracks=await exportMotion(glbUrl,motion,format,API);
+      const tracks=await exportMotion(glbUrl,motion,format,API,rigProfile);
       setStatus(format==="glb" ? "Animated GLB ready · "+tracks+" tracks" : "Animated FBX ready");
       setStatusKind("success");
     } catch (e) {
@@ -897,7 +904,7 @@ function App() {
     }
   }
 
-  const glbUrl = useMemo(() => character ? `${API}/characters/${character.id}/model.glb` : null, [character]);
+  const glbUrl = rigId ? `${API}/characters/${rigId}/model.glb` : null;
   const facialBoneCount = character?.manifest.facial_bones?.filter((name) => /(jaw|mandible|mouth|lip|brow|cheek|tongue)/i.test(name)).length ?? 0;
   const canAnimateFace = Boolean(
     character?.manifest.facial_blend_shapes.length ||
@@ -923,7 +930,7 @@ function App() {
             </div>)}
         </section>
   ), [history, query, motion?.id, isGenerating, deletingAnimationId, project?.id]);
-  const providerName = motion?.provider==="gen3" ? "Gen 3" : motion?.provider==="gen2" ? "Gen 2 · Text only"
+  const providerName = motion?.provider==="gen5" ? "Gen 5" : motion?.provider==="gen4" ? "Gen 4" : motion?.provider==="gen3" ? "Gen 3" : motion?.provider==="gen2" ? "Gen 2 · Text only"
     : motion?.provider==="gen2-guided" ? "Gen 2 · Guided"
     : motion?.provider === "pose-editor" ? "Edited animation"
     : motion?.provider === "bind-pose" ? "Bind pose"
@@ -956,7 +963,7 @@ function App() {
         <nav><a href="#/studio" aria-current={!trainPage?"page":undefined}><Film/>Animation studio</a>
         <a href="#/training" aria-current={trainPage?"page":undefined}><Cpu/>AI training</a></nav>
         <div className="top-actions">
-          <span className="chip"><i className={trainingStatus?.gen3?.ready?"online":""}/>{trainingStatus?.gen3?.ready?"Model ready":trainingStatus?.status??"Connecting"}</span>
+          <span className="chip"><i className={trainingStatus?.gen4?.ready || trainingStatus?.gen3?.ready?"online":""}/>{trainingStatus?.gen4?.ready || trainingStatus?.gen3?.ready?"Model ready":trainingStatus?.status??"Connecting"}</span>
           {!trainPage && <div className="export-actions">
             <select aria-label="Export format" value={format} disabled={exporting}
               onChange={event=>setFormat(event.target.value==="fbx"?"fbx":"glb")}>
@@ -1035,6 +1042,7 @@ function App() {
       <main className="center">
         <div className="viewport">
           <div className="view-tools">
+            {rigId&&rigId!==character?.id&&<button className="secondary" title="Return to source rig" onClick={()=>setTargetId("")}>Target · Reset</button>}
             <select aria-label="Camera angle" value={view} onChange={e=>setView(e.target.value)}>
               {["Perspective","Front","Side"].map(v=><option key={v}>{v}</option>)}
             </select>
@@ -1048,7 +1056,7 @@ function App() {
               <button title={focus?"Exit focus mode":"Focus mode"} onClick={()=>setFocus(!focus)}>{focus?<Minimize/>:<Maximize/>}</button>
             </div>
           </div>
-          <div className="view-caption">{character && <><Box/>{character.name} <span>· {character.manifest.skeleton?.bone_count??0} bones</span></>}</div>
+          <div className="view-caption">{targetCharacter && <><Box/>{targetCharacter.name} <span>· {boneNames.length} bones</span></>}</div>
           {pathMode && <div className="path-tools">
             <span><Waypoints/>Click the floor to add waypoints</span>
             <label><input type="checkbox" checked={pathClosed} onChange={e=>setPathClosed(e.target.checked)}/> Loop</label>
@@ -1061,14 +1069,19 @@ function App() {
             <ambientLight intensity={1.2} />
             <directionalLight position={[4, 8, 6]} intensity={2} castShadow />
             {glbUrl && grid && <CharacterFloorGrid url={glbUrl} onFloor={setFloorY} />}
-            {glbUrl && <CharacterModel
-              url={glbUrl}
+            {glbUrl&&compare&&<group position={[-.9,0,0]}><CharacterModel
+              url={comparison==="before"?glbUrl:API+"/characters/"+comparison+"/model.glb"}
+              profile={comparison==="before"?baseline:compareProfile}
+              motion={motion} row={row} index={currentFrame} bonesVisible={bonesVisible}
+              onBones={ignoreRig} onParents={ignoreRig} onRigCoverage={ignoreRig}/></group>}
+            {glbUrl && <group position={[compare?.9:0,0,0]}><CharacterModel capture={capture}
+              url={glbUrl} profile={rigProfile}
               motion={motion}
               row={row} index={currentFrame} bonesVisible={bonesVisible}
-              onBones={setBoneNames}
+              onBones={setBoneNames} onParents={setParents}
               onRigCoverage={setRigNames}
-            />}
-            {glbUrl && <CameraFit url={glbUrl} angle={view==="Perspective" && motion?.lounge ? "Lounge" : motion?.fridge && view==="Perspective" ? "Kitchen" : view} reset={reset} />}
+            /></group>}
+            {glbUrl && <CameraFit compare={compare} url={glbUrl} angle={view==="Perspective" && motion?.lounge ? "Lounge" : motion?.fridge && view==="Perspective" ? "Kitchen" : view} reset={reset} />}
             <PathEditor points={path} floorY={floorY} active={pathMode} closed={pathClosed}
               onAdd={point=>setPath(current=>[...current, point])} />
             <OrbitControls makeDefault enabled={!pathMode} enableDamping dampingFactor={.15} />
@@ -1080,10 +1093,10 @@ function App() {
           segments={segments} setSegments={setSegments} span={duration}/>
       </main>
       <aside className="right-panel">
-        <div className="tabs">{["Create","Pose editor"].map(t=>
+        <div className="tabs">{["Create","Rig Manager","Pose editor"].map(t=>
           <button key={t} aria-pressed={tab===t} onClick={()=>{setTab(t);if(t!=="Create")setPlaying(false)}}>
             {t==="Create"?<WandSparkles/>:<Bone/>}{t}</button>)}</div>
-        {tab==="Pose editor"?<div className="settings rig-tools">
+        {tab==="Rig Manager"?<RigManager motion={motion} frame={currentFrame} capture={side=>capture.current?.(side)} target={targetPicker} parents={parents} key={rigId} id={rigId} list={boneNames} profile={rigProfile} update={value=>setRigDraft({id:rigId,value})} visible={bonesVisible} show={showBones}/>:tab==="Pose editor"?<div className="settings rig-tools">
           <h2>Rig &amp; pose</h2>
           <label><input type="checkbox" checked={bonesVisible} onChange={e => showBones(e.target.checked)} /> Show skeleton</label>
           <label><input type="checkbox" checked={constraints} onChange={e => setConstraints(e.target.checked)} /> Joint limits &amp; floor on save</label>
@@ -1111,10 +1124,14 @@ function App() {
             <label className="field-label">Motion source
               <select aria-label="Motion source" value={engine} disabled={!bodyEnabled} onChange={e=>setEngine(e.target.value)}>
                 <option value="library">Library + procedural fallback</option>
+                <option disabled={!trainingStatus?.gen5?.ready} value="gen5">Gen 5 · Compose</option>
+                <option disabled={!trainingStatus?.gen4?.ready} value="gen4">Gen 4 · Standalone</option>
                 <option disabled={!trainingStatus?.gen3?.ready} value="gen3">Gen 3 · Adaptive</option>
               </select>
             </label>
-            {gen2 && <small>Matches clips and refines body movement and foot contacts.</small>}
+            {engine==="gen5" && <small>Combine walking, running or jumping with a wave, salute, cheer or clap. Try “walk while waving”.</small>}
+            {engine==="gen4" && <small>Generates motion from the local model without source clips.</small>}
+            {engine==="gen3" && <small>Matches clips and refines body movement and foot contacts.</small>}
             {useNeural && /then|سپس/i.test(prompt) && <small>Sequences use local clips.</small>}
         <div className="field-grid">
           <label>Duration (sec)
@@ -1162,7 +1179,7 @@ function App() {
               <small>Generate again to apply changes. Export uses the current animation.</small>}
             {!project ? <small>Select a project to generate motion.</small> : bodyEnabled && !boneNames.length ? <small>Body animation requires a rigged character.</small> : null}
             {keys.length>0 && <small>Save or reset changes in Pose editor first.</small>}
-            <button className="primary generate" onClick={()=>generate()} disabled={isGenerating || (bodyEnabled && ((gen2 && !trainingStatus?.gen3?.ready) || (useNeural && !trainingStatus?.model_ready))) || !project || !character || (!prompt.trim() && !segments.some(item=>item.prompt.trim())) || (bodyEnabled && !boneNames.length) || duration<.1 || duration>60 || !!keys.length || (!bodyEnabled && !(canAnimateFace && faceEnabled))}>
+            <button className="primary generate" onClick={()=>generate()} disabled={isGenerating || (bodyEnabled && ((gen2 && !(engine==="gen5" ? trainingStatus?.gen5?.ready : engine==="gen4" ? trainingStatus?.gen4?.ready : trainingStatus?.gen3?.ready)) || (useNeural && !trainingStatus?.model_ready))) || !project || !character || (!prompt.trim() && !segments.some(item=>item.prompt.trim())) || (bodyEnabled && !boneNames.length) || duration<.1 || duration>60 || !!keys.length || (!bodyEnabled && !(canAnimateFace && faceEnabled))}>
               {isGenerating?<LoaderCircle className="spin"/>:<WandSparkles/>}{isGenerating?"Generating…":"Generate animation"}
             </button>
           </div>
