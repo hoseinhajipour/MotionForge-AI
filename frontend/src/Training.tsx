@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState,useMemo} from "react";
 import {Cpu, FilePlus2, Database, RefreshCw, Search, Trash2, ArrowUpRight, CloudDownload, Video} from "lucide-react";
-const API=(location.search.includes("gen3studio") ? "http://127.0.0.1:18010/api" : "http://127.0.0.1:8010/api");
+const API="http://127.0.0.1:8010/api";
 type MotionDataset = {
   id: string;
   source_name: string;
@@ -273,6 +273,17 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
       setStatusKind("error");
     });
   }, []);
+
+  useEffect(() => {
+    if (trainingStatus?.gen5?.ready) return;
+    const retry = window.setInterval(async () => {
+      try {
+        const response = await fetch(API+"/training/status");
+        if (response.ok) setTrainingStatus(await response.json());
+      } catch { /* The local API may still be starting. */ }
+    }, 5000);
+    return () => window.clearInterval(retry);
+  }, [trainingStatus?.gen5?.ready]);
 
   useEffect(() => {
     if (trainingStatus?.status !== "training") return;

@@ -29,6 +29,25 @@ $gen3Python = Join-Path $HOME ".venvs/motionforge3/Scripts/python.exe"
 if (Test-Path $gen3Python) { $python = $gen3Python }
 if (-not (Test-Path $python)) { $python = (Get-Command python).Source }
 $backendUrl = "http://127.0.0.1:8010/api/system/health"
+$statusUrl = "http://127.0.0.1:8010/api/training/status"
+if (Test-LocalUrl $backendUrl) {
+    $current = Invoke-RestMethod $statusUrl -TimeoutSec 30
+    if ($null -eq $current.gen5 -or ($current.gen5.ready -and $current.provider -ne "gen5")) {
+        $listener = Get-NetTCPConnection -State Listen -LocalPort 8010 -LocalAddress 127.0.0.1
+        $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener.OwningProcess)"
+        $savedId = Get-Content (Join-Path $runDir "backend.pid") -ErrorAction SilentlyContinue
+        if (!$savedId -or ($savedId -ne $owner.ProcessId -and $savedId -ne $owner.ParentProcessId) -or
+            $owner.CommandLine -notmatch 'uvicorn backend\.main:app .*--port 8010$') {
+            throw "An unmanaged older API is on port 8010. Stop it and launch this script again."
+        }
+        if ($current.status -eq "training" -or (Get-NetTCPConnection -LocalPort 8010 -State Established -ErrorAction SilentlyContinue)) {
+            throw "MotionForge is busy. Relaunch after active work finishes to update the API."
+        }
+        Write-Host "Restarting the outdated MotionForge API for Gen 5."
+        Stop-Process -Id $owner.ProcessId -ErrorAction Stop
+        Wait-Process -Id $owner.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+    }
+}
 if (-not (Test-LocalUrl $backendUrl)) {
     $backendPort = Get-NetTCPConnection -State Listen -LocalPort 8010 -ErrorAction SilentlyContinue
     if ($backendPort) { throw "Port 8010 is occupied, but the MotionForge API is not responding." }
@@ -42,6 +61,12 @@ if (-not (Test-LocalUrl $backendUrl)) {
     Wait-LocalUrl $backendUrl $backend $backendErr
 }
 
+$modelStatus = Invoke-RestMethod $statusUrl -TimeoutSec 30
+if (!$modelStatus.gen5.ready) {
+    Write-Warning "Gen 5 is not ready. Check gen5.npz. $($modelStatus.gen5.error)"
+} else {
+    Write-Host "Gen 5 ready (default)"
+}
 $editorUrl = "http://127.0.0.1:5173"
 if (-not (Test-LocalUrl $editorUrl)) {
     $frontendDir = Join-Path $root "frontend"

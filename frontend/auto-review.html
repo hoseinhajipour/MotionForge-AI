@@ -1,0 +1,68 @@
+<script type=module>
+import * as T from 'three'
+import {GLTFLoader} from 'three/examples/jsm/loaders/GLTFLoader.js'
+import {mapBones} from './src/rig.ts'
+const scene=new T.Scene(), camera=new T.PerspectiveCamera(30,640/640,.01,80), r=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
+r.setSize(640,640);r.shadowMap.enabled=true;r.shadowMap.type=T.PCFSoftShadowMap
+scene.background=new T.Color(0xa4b6c6);scene.fog=new T.FogExp2(0xa4b6c6,.105)
+const floor=new T.Mesh(new T.PlaneGeometry(120,120),new T.MeshStandardMaterial({color:0x647d91}))
+floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;scene.add(floor)
+const grid=new T.GridHelper(60,80,0xbccddd,0xbccddd);grid.material.transparent=true;grid.material.opacity=.22;grid.position.y=.001;scene.add(grid)
+scene.add(new T.HemisphereLight(0xfffaff,0xe8c4a1,1.45))
+const sun=new T.DirectionalLight(0xfff4df,2.2);sun.position.set(3,6,4);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-6,right:6,top:6,bottom:-6});sun.shadow.normalBias=.012;scene.add(sun)
+const rim=new T.DirectionalLight(0xd5eeff,2.7);rim.position.set(-2,3,-4);scene.add(rim)
+import {prepareIK} from './src/ik.ts'
+import {defaults,joints} from './src/rig.ts'
+const canvas=document.createElement('canvas');canvas.width=1280;canvas.height=720;const ctx=canvas.getContext('2d')
+import {autoRig} from './src/autoRig.ts'
+const actors=[],tests=[]
+window.files=[]
+window.setup=async()=>{
+ for(const url of ['/actor.glb','/second.glb']){
+  const data=await (await fetch(url)).arrayBuffer(),out=autoRig(data)
+  if(out===data||autoRig(out)!==out)throw Error('skin detection')
+  files.push((await new Promise(resolve=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.readAsDataURL(new Blob([out]))})).split(',')[1])
+  const actor=(await new GLTFLoader().parseAsync(out,'')).scene
+  actor.traverse(o=>{if(o.isMesh){
+    if(!o.isSkinnedMesh||o.skeleton.bones.length!==59)throw Error('skin')
+    o.castShadow=true;o.frustumCulled=false
+    const w=o.geometry.attributes.skinWeight
+    for(let i=0;i<w.count;i++)if(!(Math.abs(w.getX(i)+w.getY(i)+w.getZ(i)+w.getW(i)-1)<1e-5))throw Error('weights')
+  }})
+  const box=new T.Box3().setFromObject(actor,true)
+  const helper=new T.SkeletonHelper(actor)
+  helper.material.vertexColors=false;helper.material.color.set(0x003456)
+  helper.material.depthTest=false;helper.renderOrder=10
+  actor.traverse(o=>{if(o.isBone){
+    const dot=new T.Mesh(new T.SphereGeometry(.014*box.max.y,12,8),new T.MeshBasicMaterial({color:0x00ffca,depthTest:false}))
+    dot.renderOrder=12;dot.name="marker";o.add(dot)
+  }})
+  actors.push({actor,helper,h:box.max.y-box.min.y})
+ }
+ for(const [i,m] of clips.entries()){
+  const {actor,h,helper}=actors[i%2],ik=prepareIK(actor,m,defaults)
+  if(ik.arms.length!==2||ik.feet.length!==2)throw Error('IK')
+  tests.push({actor,h,helper,ik})
+ }
+ return tests.map(t=>[t.h,t.ik.scale])
+}
+window.draw=(i,f)=>{
+ const {actor,h,helper,ik}=tests[i]
+ actors.forEach(a=>scene.remove(a.actor,a.helper));scene.add(actor,helper)
+ ik.apply(f)
+ const center=ik.hips.getWorldPosition(new T.Vector3())
+ const a=i<2?-.72:.32,d=h*2.48
+ camera.position.set(center.x+d*Math.sin(a),h*.65,center.z+d*Math.cos(a));camera.lookAt(center.x,h*.48,center.z)
+ for(let j=0;j<2;j++){
+  helper.visible=!j;actor.traverse(o=>{if(o.name==="marker")o.visible=!j})
+  r.render(scene,camera);ctx.drawImage(r.domElement,j*640,40)
+ }
+ ctx.fillStyle='#132838';ctx.fillRect(0,0,1280,64);ctx.fillRect(0,656,1280,64)
+ ctx.fillStyle='#72efd1';ctx.font='bold 21px Arial'
+ ctx.fillText('MOTIONFORGE    /    AUTO-RIG',30,40);ctx.fillText('01    /    Skeleton overlay',30,696);ctx.fillText('02    /    Skinned motion',670,696)
+ ctx.fillStyle='#fff';ctx.fillText('BODY   0'+(1+i%2)+'     •     59 JOINTS     /     CLIP   0'+(i<2?1:2),820,40)
+ ctx.fillRect(639,64,2,592)
+ ctx.fillStyle='#70ebce';ctx.fillRect(0,716,1280*(120*i+f+1)/480,4)
+ return canvas.toDataURL('image/jpeg',.94).split(',')[1]
+}
+</script>

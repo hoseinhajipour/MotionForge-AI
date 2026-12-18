@@ -1,3 +1,5 @@
+import {facePose} from "./facePose";
+import {autoRig} from "./autoRig";
 import {prepareIK} from "./ik";
 import {clone as cloneSkin} from "three/addons/utils/SkeletonUtils.js";
 import { PosePanel, poseAt, type PoseKey, type Limits } from "./PosePanel";
@@ -70,7 +72,7 @@ export type Motion = {
   warnings?: string[];
 };
 
-const API = (location.search.includes("gen3studio") ? "http://127.0.0.1:18010/api" : "http://127.0.0.1:8010/api");
+const API = "http://127.0.0.1:8010/api";
 const QUICK_ACTIONS = [
   { label: "Idle", prompt: "Standing Idle" },
   { label: "Walk", prompt: "Normal Walk" },
@@ -195,10 +197,8 @@ function CharacterModel({ capture,profile, url, motion, row, index, bonesVisible
       });
     });
 
-    const jawOpen = facialChannelValues.get("jawopen") ?? 0;
-    facialRestRotations.current.forEach((rest, bone) => {
-      if (!/(lowerjaw|jaw|mandible)/i.test(bone.name)) return;
-      bone.rotation.set(rest.x + jawOpen * 0.35, rest.y, rest.z);
+    facialRestRotations.current.forEach((rest,bone)=>{
+      if (/jaw|mandible|^mixamorigFace/i.test(bone.name)) bone.rotation.copy(facePose(bone.name,rest,facialChannelValues))
     });
   });
 
@@ -375,7 +375,7 @@ function App() {
   const [faceEnabled, setFaceEnabled] = useState(true);
   const [handsEnabled, setHandsEnabled] = useState(true);
   const [rootMotion, setRootMotion] = useState(false);
-  const [engine,setEngine] = useState("gen4");
+  const [engine,setEngine] = useState("gen5");
   const gen2 = engine==="gen3" || engine==="gen4" || engine==="gen5";
   const useNeural = engine==="neural";
   const [seamlessLoop, setSeamlessLoop] = useState(false);
@@ -666,11 +666,14 @@ function App() {
     setStatus("Importing character...");
     setStatusKind("info");
     const form = new FormData();
-    form.append("file", file);
+    
     files.filter((item) => item !== file).forEach((asset) => {
       form.append("assets", asset, asset.webkitRelativePath || asset.name);
     });
     try {
+      const raw=await file.arrayBuffer()
+      const rigged=autoRig(raw)
+      form.append("file",rigged===raw?file:new File([rigged],file.name,{type:"model/gltf-binary"}))
       const response = await fetch(`${API}/characters/import`, { method: "POST", body: form });
       if (!response.ok) throw new Error(`Import failed (${response.status}): ${await response.text()}`);
       const manifest = await response.json();
@@ -684,7 +687,7 @@ function App() {
         projectList.find((entry) => entry.character_id === item.id);
       setProject(newProject ?? null);
       void createThumbnail(item);
-      setStatus(`${file.name} imported. Creating model thumbnail...`);
+      setStatus(`${file.name} imported${raw===rigged?"":" with automatic body rig"}. Creating model thumbnail...`);
       setStatusKind("success");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Character import failed.");
@@ -839,7 +842,7 @@ function App() {
 
     setIsGenerating(true);
     setPlaying(false);
-    const source = trainingStatus?.dataset_count
+    const source = !bind && bodyEnabled && gen2 ? engine : trainingStatus?.dataset_count
       ? "personal motion library"
       : "procedural motion";
     setStatus(`Generating with ${source}...`);
@@ -930,7 +933,7 @@ function App() {
             </div>)}
         </section>
   ), [history, query, motion?.id, isGenerating, deletingAnimationId, project?.id]);
-  const providerName = motion?.provider==="gen5" ? "Gen 5" : motion?.provider==="gen4" ? "Gen 4" : motion?.provider==="gen3" ? "Gen 3" : motion?.provider==="gen2" ? "Gen 2 · Text only"
+  const providerName = !motion && gen2 ? "Gen "+engine.slice(-1) : motion?.provider==="gen5" ? "Gen 5" : motion?.provider==="gen4" ? "Gen 4" : motion?.provider==="gen3" ? "Gen 3" : motion?.provider==="gen2" ? "Gen 2 · Text only"
     : motion?.provider==="gen2-guided" ? "Gen 2 · Guided"
     : motion?.provider === "pose-editor" ? "Edited animation"
     : motion?.provider === "bind-pose" ? "Bind pose"
@@ -943,7 +946,7 @@ function App() {
       : !motion && trainingStatus?.dataset_count
         ? "Personal Motion Library"
         : "Procedural Animation";
-  const providerNote = motion?.timeline?.actions
+  const providerNote = !motion && gen2 ? "Local model" : motion?.timeline?.actions
     ? `${motion.timeline.actions.length} clips · ${motion.duration.toFixed(2)}s`
     : motion?.timeline
     ? `Seated pause ${motion.timeline.pause_seconds}s · Drink at ${(motion.timeline.drink / motion.fps).toFixed(2)}s · Total ${motion.duration.toFixed(2)}s`
@@ -963,7 +966,7 @@ function App() {
         <nav><a href="#/studio" aria-current={!trainPage?"page":undefined}><Film/>Animation studio</a>
         <a href="#/training" aria-current={trainPage?"page":undefined}><Cpu/>AI training</a></nav>
         <div className="top-actions">
-          <span className="chip"><i className={trainingStatus?.gen4?.ready || trainingStatus?.gen3?.ready?"online":""}/>{trainingStatus?.gen4?.ready || trainingStatus?.gen3?.ready?"Model ready":trainingStatus?.status??"Connecting"}</span>
+          <span className="chip"><i className={trainingStatus?.gen5?.ready || trainingStatus?.gen4?.ready || trainingStatus?.gen3?.ready?"online":""}/>{trainingStatus?.gen5?.ready || trainingStatus?.gen4?.ready || trainingStatus?.gen3?.ready?"Model ready":trainingStatus?.status??"Connecting"}</span>
           {!trainPage && <div className="export-actions">
             <select aria-label="Export format" value={format} disabled={exporting}
               onChange={event=>setFormat(event.target.value==="fbx"?"fbx":"glb")}>
@@ -985,7 +988,7 @@ function App() {
       <aside className="left-panel">
         <div className="panel-heading"><span>Characters</span></div>
         <label className="upload">
-          <Upload size={16} /> Import character
+          <Upload size={16} /> Import character · Auto-rig
           <input type="file" accept=".glb,.png,.jpg,.jpeg,.webp,.ktx2,.bin" multiple onChange={upload} />
         </label>
         <div className="character-list">
@@ -1129,6 +1132,7 @@ function App() {
                 <option disabled={!trainingStatus?.gen3?.ready} value="gen3">Gen 3 · Adaptive</option>
               </select>
             </label>
+            {engine==="gen5" && trainingStatus && !trainingStatus.gen5?.ready && <small role="alert">Gen 5 unavailable. {trainingStatus.gen5 ? "Check the local gen5.npz model." : "Restart MotionForge using scripts/start_local.ps1."}</small>}
             {engine==="gen5" && <small>Combine walking, running or jumping with a wave, salute, cheer or clap. Try “walk while waving”.</small>}
             {engine==="gen4" && <small>Generates motion from the local model without source clips.</small>}
             {engine==="gen3" && <small>Matches clips and refines body movement and foot contacts.</small>}

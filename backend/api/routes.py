@@ -334,7 +334,7 @@ def local_training_status():
         "message": state.message if state else ("Gen 3 ready" if model_ready else "Train Gen 3 with local motion clips."),
         "dataset_count": len(datasets),
         "model_ready": model_ready,
-        "provider": "gen4" if standalone["ready"] else "gen3" if model_ready else ("local-library" if datasets else "procedural"),
+        "provider": "gen5" if composed["ready"] else "gen4" if standalone["ready"] else "gen3" if model_ready else ("local-library" if datasets else "procedural"),
         "blender_available": find_blender() is not None,
         "training_device": info.get("metrics",{}).get("device","auto"),
     }
@@ -1129,6 +1129,11 @@ def generate_animation(request: GenerateRequest):
     manifest = json.loads(character.manifest_json)
     facial_available = has_facial_animation_data(manifest)
     facial_enabled = request.facial_animation and facial_available
+    # An explicit null selects library mode. Keep pinned clips and special modes intact.
+    if ("gen2" not in request.model_fields_set and request.body_animation
+            and not (request.clip_id or request.use_neural_model or request.bind_pose)
+            and GEN5_PATH.is_file()):
+        request = request.model_copy(update={"gen2": "gen5"})
     dataset_records = [] if request.gen2 in ("gen4","gen5") else db.query(MotionDatasetRecord).order_by(MotionDatasetRecord.created_at.asc()).all()
     datasets = _dataset_payload(dataset_records)
 

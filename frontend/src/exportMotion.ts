@@ -1,3 +1,4 @@
+import {facePose} from "./facePose";
 import {prepareIK} from "./ik";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -28,7 +29,7 @@ export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx"
     props.pose(data.frames[0]);
   }
   const channels = motion.face_channels.map(normalizeRigName);
-  const jaw = channels.indexOf("jawopen");
+  
   const euler = new THREE.Euler(), q = new THREE.Quaternion();
   if(motion.available_channels.body){
     const driven=[...bones,...solver.extras].filter((b):b is THREE.Bone=>!!b);
@@ -63,10 +64,9 @@ export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx"
         tracks.push(new THREE.NumberKeyframeTrack(obj.uuid+".morphTargetInfluences",times,weights));
       }
     }
-    if (obj instanceof THREE.Bone && /jaw|mandible/i.test(obj.name) && jaw>=0) {
+    if (obj instanceof THREE.Bone && /jaw|mandible|^mixamorigFace/i.test(obj.name)) {
       const values=indices.flatMap(i=>{
-        euler.copy(obj.rotation);
-        euler.x+=motion.facial_weights[i][jaw]*.35;
+        euler.copy(facePose(obj.name,obj.rotation,new Map(channels.map((c,k)=>[c,motion.facial_weights[i]?.[k]??0]))));
         return q.setFromEuler(euler).toArray();
       });
       tracks.push(new THREE.QuaternionKeyframeTrack(obj.uuid+".quaternion",times,values));

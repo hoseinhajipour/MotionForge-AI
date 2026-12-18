@@ -1,0 +1,93 @@
+<script type=module>
+import * as T from 'three'
+import {GLTFLoader} from 'three/examples/jsm/loaders/GLTFLoader.js'
+import {mapBones} from './src/rig.ts'
+const scene=new T.Scene(), camera=new T.PerspectiveCamera(30,640/640,.01,80), r=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
+r.setSize(640,640);r.shadowMap.enabled=true;r.shadowMap.type=T.PCFSoftShadowMap
+scene.background=new T.Color(0xa4b6c6);scene.fog=new T.FogExp2(0xa4b6c6,.105)
+const floor=new T.Mesh(new T.PlaneGeometry(120,120),new T.MeshStandardMaterial({color:0x647d91}))
+floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;scene.add(floor)
+const grid=new T.GridHelper(60,80,0xbccddd,0xbccddd);grid.material.transparent=true;grid.material.opacity=.22;grid.position.y=.001;scene.add(grid)
+scene.add(new T.HemisphereLight(0xfffaff,0xe8c4a1,1.45))
+const sun=new T.DirectionalLight(0xfff4df,2.2);sun.position.set(3,6,4);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-6,right:6,top:6,bottom:-6});sun.shadow.normalBias=.012;scene.add(sun)
+const rim=new T.DirectionalLight(0xd5eeff,2.7);rim.position.set(-2,3,-4);scene.add(rim)
+import {prepareIK} from './src/ik.ts'
+import {defaults,joints} from './src/rig.ts'
+const canvas=document.createElement('canvas');canvas.width=1280;canvas.height=720;const ctx=canvas.getContext('2d')
+import {autoRig} from './src/autoRig.ts'
+const actors=[],tests=[]
+window.files=[]
+window.setup=async()=>{
+ for(const url of ['/actor.glb','/second.glb','/angled0.glb','/angled1.glb']){
+  const data=await (await fetch(url)).arrayBuffer(),out=autoRig(data)
+  if(out===data||autoRig(out)!==out)throw Error('skin detection')
+  files.push((await new Promise(resolve=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.readAsDataURL(new Blob([out]))})).split(',')[1])
+  const actor=(await new GLTFLoader().parseAsync(out,'')).scene
+  actor.traverse(o=>{if(o.isMesh){
+    if(!o.isSkinnedMesh||o.skeleton.bones.length!==59)throw Error('skin')
+    o.castShadow=true;o.frustumCulled=false
+    const w=o.geometry.attributes.skinWeight
+    for(let i=0;i<w.count;i++)if(!(Math.abs(w.getX(i)+w.getY(i)+w.getZ(i)+w.getW(i)-1)<1e-5))throw Error('weights')
+  }})
+  const box=new T.Box3().setFromObject(actor,true)
+  if(actors.length===0){
+    const controls=[]
+    actor.traverse(o=>{if(o.isBone&&o.name.includes("Face"))controls.push(o)})
+    for(const bone of controls){
+      const dot=new T.Mesh(new T.SphereGeometry(.008,16,12),new T.MeshBasicMaterial({color:0x00ffd6,depthTest:false}))
+      dot.position.z=.055;dot.renderOrder=10;dot.name="control";bone.add(dot)
+    }
+  }
+  actors.push({actor,h:box.max.y-box.min.y})
+ }
+ for(let j=0;j<2;j++){
+   actors.push({actor:(await new GLTFLoader().loadAsync('/old'+j+'.glb')).scene,h:actors[j].h})
+   actors.push({actor:(await new GLTFLoader().loadAsync('/angled'+j+'.glb')).scene,h:actors[j].h})
+ }
+ return actors.map(({actor,h},j)=>{
+   if(j===5||j===7)return h
+   const ik=prepareIK(actor,clips[0],defaults)
+   actors[j].ik=ik
+   if(ik.arms.length!==2||ik.feet.length!==2)throw Error('missing limbs')
+   const fingers=ik.bones.filter(b=>b&&/Hand.+[123]/.test(b.name)).length
+   if(j<4&&fingers!==30)throw Error('finger mapping '+fingers)
+   return [h,fingers,actor.getObjectByName('mixamorigRightArm').getWorldPosition(new T.Vector3()).toArray()]
+ })
+}
+import {facePose} from './src/facePose.ts'
+const world=b=>b.getWorldPosition(new T.Vector3())
+window.draw=(i,f)=>{
+ const k=i%2,body=i<2,hand=i>=2&&i<4,m=clips[i]
+ const w=.5-.5*Math.cos(f*Math.PI/30)
+ for(let j=0;j<2;j++){
+  const {actor,h,ik}=actors[j?(body?k+2:k):4+2*k+(body?1:0)]
+  actors.forEach(a=>scene.remove(a.actor));scene.add(actor)
+  const row=m.canonical_joints.map(n=>/_(index|middle|ring|pinky|thumb)_/.test(n)?[w*(n.includes('thumb')?.18:.39),0,0]:[0,0,0])
+  if(ik)ik.apply(f,body?m.body_rotations[f]:row)
+  const values=new Map([['jawopen',w],['mouthsmileleft',w],['mouthsmileright',w],['browinnerup',w],['browouterupleft',w],['browouterupright',w],['eyeblinkleft',w**8],['eyeblinkright',w**8]])
+  actor.traverse(o=>{if(o.name==="control")o.visible=!body&&!hand;if(o.isBone&&o.name.includes('Face'))o.rotation.copy(facePose(o.name,new T.Euler(),values))})
+  if(body){
+    camera.position.set(h*.26,h*.57,h*2.52);camera.lookAt(0,h*.48,0)
+  }else if(hand){
+    const c=world(actor.getObjectByName('mixamorigRightHand'))
+    c.x-=h*.047;c.y-=h*.012
+    camera.position.copy(c).add(new T.Vector3(-.06,.165,.265).multiplyScalar(h));camera.lookAt(c)
+  }else{
+    const c=world(actor.getObjectByName('mixamorigHead'))
+    c.y=h*(k?.837:.913)
+    camera.position.copy(c).add(new T.Vector3(.13,.01,k?.89:.46).multiplyScalar(h));camera.lookAt(c)
+  }
+  r.render(scene,camera);ctx.drawImage(r.domElement,j*640,40)
+ }
+ ctx.fillStyle='#132838';ctx.fillRect(0,0,1280,64);ctx.fillRect(0,656,1280,64)
+ ctx.fillStyle='#72efd1';ctx.font='bold 21px Arial'
+ ctx.fillText('MOTIONFORGE    /    AUTO-RIG    04',30,40)
+ ctx.fillText(body?'INPUT    /    Unrigged A-pose':'PHASE 03    /    Body only',30,696)
+ ctx.fillText(body?'OUTPUT    /    Automatic rig + motion':hand?'PHASE 04    /    Finger curl':k?'PHASE 04    /    Facial controls':'PHASE 04    /    Face control markers',670,696)
+ ctx.fillStyle='#fff';ctx.fillText('BODY   0'+(1+k)+'     /     '+(body?'POSE FIT':hand?'HAND TEST':'FACE TEST'),920,40)
+ ctx.fillRect(639,64,2,592)
+ ctx.fillStyle='#70ebce';ctx.fillRect(0,716,1280*(120*i+f+1)/720,4)
+ return canvas.toDataURL('image/jpeg',.94).split(',')[1]
+}
+</script>
+

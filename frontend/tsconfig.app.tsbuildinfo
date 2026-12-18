@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/posepanel.tsx","./src/rigmanager.tsx","./src/timeline.tsx","./src/training.tsx","./src/exportmotion.ts","./src/ik.ts","./src/kitchen.ts","./src/main.tsx","./src/rig.ts"],"version":"5.6.3"}
+{"root":["./src/app.tsx","./src/posepanel.tsx","./src/rigmanager.tsx","./src/timeline.tsx","./src/training.tsx","./src/autorig.ts","./src/exportmotion.ts","./src/facepose.ts","./src/ik.ts","./src/kitchen.ts","./src/main.tsx","./src/rig.ts","./src/surfacerig.ts"],"version":"5.6.3"}
