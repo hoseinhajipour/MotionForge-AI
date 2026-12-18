@@ -12,6 +12,7 @@ export function FacialRetarget({id,url,bones,morphs,config,onChange,onPreview,mo
 }){
  const [detectedBones,setDetectedBones]=useState<string[]>([]);
  const [detectedShapes,setDetectedShapes]=useState<string[]>([]);
+ const [adjustBone,setAdjustBone]=useState("");
  const [filter,setFilter]=useState("");
  const [showAll,setShowAll]=useState(false);
  const [tab,setTab]=useState<"mapping"|"preview">(mode==="test"?"preview":"mapping");
@@ -39,6 +40,7 @@ export function FacialRetarget({id,url,bones,morphs,config,onChange,onPreview,mo
  const allBones=useMemo(()=>[...new Set([...bones,...detectedBones])],[bones,detectedBones]);
  const allShapes=useMemo(()=>[...new Set([...morphs,...detectedShapes])],[morphs,detectedShapes]);
  const facial=useMemo(()=>faceBones(allBones),[allBones]);
+ useEffect(()=>{if(!facial.includes(adjustBone))setAdjustBone(facial[0]??"")},[facial,adjustBone]);
  const mappedShapes=Object.keys(config.shapes).filter(key=>config.shapes[key]&&allShapes.includes(config.shapes[key])).length;
  const mappedBones=Object.keys(config.bones).filter(key=>config.bones[key]&&facial.includes(config.bones[key])).length;
  function update(next:Partial<FaceConfig>){onChange({...config,...next})}
@@ -67,7 +69,7 @@ export function FacialRetarget({id,url,bones,morphs,config,onChange,onPreview,mo
    {tab==="mapping"?<>
      <div className="face-summary"><span><b>{allShapes.length}</b> blend shapes</span><span><b>{facial.length}</b> facial bones</span>
        <button className="secondary" onClick={()=>onChange(autoFaceConfig(facial,allShapes))}><Sparkles/> Auto detect</button></div>
-     <p className="face-note">Auto detection recognizes ARKit and MetaHuman names. Change any target below. Empty means this control is skipped.</p>
+     <p className="face-note">Raw meshes use scanned landmarks to place facial bones and bake expression targets from their poses. Existing ARKit and MetaHuman names are also detected. Replace any mapping below to correct it manually.</p>
      <div className="face-options">
        <label>Expression gain <b>{config.gain.toFixed(2)}×</b><input type="range" min="0" max="2" step=".05" value={config.gain} onChange={e=>update({gain:+e.target.value})}/></label>
        <label>Jaw opening <b>{config.jawGain.toFixed(2)}</b><input type="range" min=".05" max=".8" step=".01" value={config.jawGain} onChange={e=>update({jawGain:+e.target.value})}/></label>
@@ -81,6 +83,20 @@ export function FacialRetarget({id,url,bones,morphs,config,onChange,onPreview,mo
            <option value="">Automatic / unavailable</option>{facial.map(n=><option key={n}>{n}</option>)}
          </select>
        </label>)}
+     </div>
+     <div className="face-bone-position">
+       <div className="face-section-label"><ScanFace/><b>Manual bone placement</b><span>Move a scanned facial pivot</span></div>
+       <label>Face bone<select aria-label="Face bone to reposition" value={adjustBone} onChange={e=>setAdjustBone(e.target.value)}>
+         {facial.map(name=><option key={name}>{name}</option>)}
+       </select></label>
+       {adjustBone&&(["x","y","z"] as const).map(axis=>{
+         const value=config.boneOffsets?.[adjustBone]?.[axis]??0;
+         return <label className="face-bone-axis" key={axis}><span>{axis.toUpperCase()} offset <b>{value.toFixed(3)} h</b></span>
+           <input type="range" min="-.05" max=".05" step=".001" value={value} onChange={e=>update({boneOffsets:{...config.boneOffsets,[adjustBone]:{x:config.boneOffsets?.[adjustBone]?.x??0,y:config.boneOffsets?.[adjustBone]?.y??0,z:config.boneOffsets?.[adjustBone]?.z??0,[axis]:+e.target.value}}})}/>
+         </label>;
+       })}
+       <small>Offsets are a fraction of character height and are saved with this character.</small>
+       {adjustBone&&config.boneOffsets?.[adjustBone]&&<button className="text-button" onClick={()=>{const offsets={...config.boneOffsets};delete offsets[adjustBone];update({boneOffsets:offsets})}}>Reset this bone</button>}
      </div>
      <div className="face-channel-head"><b>{showAll?"All 52 ARKit channels":"Key controls"}</b>
        <button className="text-button" onClick={()=>setShowAll(!showAll)}>{showAll?"Show key controls":"Browse all channels"}</button></div>

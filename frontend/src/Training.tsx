@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState,useMemo} from "react";
-import {Cpu, FilePlus2, Database, RefreshCw, Search, Trash2, ArrowUpRight, CloudDownload, Video} from "lucide-react";
+import {Cpu, FilePlus2, Database, RefreshCw, Search, Trash2, ArrowUpRight, CloudDownload, Video, FolderOpen} from "lucide-react";
 const API="http://127.0.0.1:8010/api";
 type MotionDataset = {
   id: string;
@@ -35,7 +35,7 @@ type MixamoClip = {
 };
 
 type TrainingStatus = {
-  gen5?: {ready:boolean};
+  gen5?: {ready:boolean;library?:{ready:boolean;training:string;progress:number;message:string;clips?:number;stale?:boolean;metrics?:{angle_mae:number;root_mae:number;device:string;skipped?:number};skipped_examples?:{label:string;error:string}[]}};
   gen4?: {ready:boolean};
   gen3?: {can_train:boolean;ready:boolean;epoch?:number};
   gen2?: { ready:boolean; can_train:boolean; train?:number; validation?:number; epoch?:number;
@@ -57,8 +57,12 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
   const [motionDatasetSearch, setMotionDatasetSearch] = useState("");
   const [trainingFile, setTrainingFile] = useState<File | null>(null);
   const [trainingLabel, setTrainingLabel] = useState("");
+  const [trainingFolderFiles, setTrainingFolderFiles] = useState<File[]>([]);
+  const [rigProfile, setRigProfile] = useState<"auto"|"mixamo"|"unity"|"unreal">("auto");
   const [isUploadingTrainingData, setIsUploadingTrainingData] = useState(false);
+  const [isUploadingFolder, setIsUploadingFolder] = useState(false);
   const [isStartingTraining, setIsStartingTraining] = useState(false);
+  const [isStartingGen5Training, setIsStartingGen5Training] = useState(false);
   const [mixamoSearch, setMixamoSearch] = useState("");
   const [mixamoClips, setMixamoClips] = useState<MixamoClip[]>([]);
   const [mixamoCatalogLoaded, setMixamoCatalogLoaded] = useState(false);
@@ -74,6 +78,7 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
   const [isUploadingMocap, setIsUploadingMocap] = useState(false);
   const [mocapBusyJobId, setMocapBusyJobId] = useState<string | null>(null);
   const trainingFileInput = useRef<HTMLInputElement>(null);
+  const trainingFolderInput = useRef<HTMLInputElement>(null);
   const mocapFileInput = useRef<HTMLInputElement>(null);
 
   async function refreshTraining() {
@@ -107,6 +112,7 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
     const form = new FormData();
     form.append("file", trainingFile);
     form.append("label", label);
+    form.append("rig_profile", rigProfile);
     setIsUploadingTrainingData(true);
     setStatus("Importing FBX into the local motion dataset...");
     setStatusKind("info");
@@ -125,6 +131,58 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
       setStatusKind("error");
     } finally {
       setIsUploadingTrainingData(false);
+    }
+  }
+
+  async function addTrainingFolder() {
+    const files = trainingFolderFiles.filter((file) => file.name.toLowerCase().endsWith(".fbx"));
+    if (!files.length) {
+      setStatus("Choose a folder containing FBX animations.");
+      setStatusKind("error");
+      return;
+    }
+    setIsUploadingFolder(true);
+    let imported = 0;
+    let failed = 0;
+    let firstFailure = "";
+    try {
+      const maxBatchBytes = 1.8 * 1024 * 1024 * 1024;
+      let offset = 0;
+      while (offset < files.length) {
+        let end = offset;
+        let batchBytes = 0;
+        while (end < files.length && end - offset < 20 &&
+          (end === offset || batchBytes + files[end].size <= maxBatchBytes)) {
+          batchBytes += files[end].size;
+          end += 1;
+        }
+        const batch = files.slice(offset, end);
+        const form = new FormData();
+        form.append("rig_profile", rigProfile);
+        form.append("relative_paths", JSON.stringify(batch.map((file) =>
+          (file as File & {webkitRelativePath?:string}).webkitRelativePath || file.name)));
+        batch.forEach((file) => form.append("files", file, file.name));
+        setStatus(`Importing FBX folder · ${Math.min(offset + batch.length, files.length)} of ${files.length} files…`);
+        setStatusKind("info");
+        const response = await fetch(`${API}/training/datasets/batch`, { method: "POST", body: form });
+        if (!response.ok) throw new Error(`FBX folder import failed (${response.status}): ${await response.text()}`);
+        const result = await response.json() as {datasets:MotionDataset[];failed:{file:string;error:string}[];message:string};
+        imported += result.datasets.length;
+        failed += result.failed.length;
+        if (!firstFailure && result.failed.length) firstFailure = `${result.failed[0].file}: ${result.failed[0].error}`;
+        offset = end;
+      }
+      await refreshTraining();
+      setTrainingFolderFiles([]);
+      if (trainingFolderInput.current) trainingFolderInput.current.value = "";
+      setStatus(`Imported ${imported} motion clip(s) from the selected folder${failed ? ` · ${failed} file(s) failed · ${firstFailure}` : ""}.`);
+      setStatusKind(failed ? "info" : "success");
+    } catch (error) {
+      await refreshTraining().catch(() => {});
+      setStatus(error instanceof Error ? error.message : "Could not import the FBX folder.");
+      setStatusKind("error");
+    } finally {
+      setIsUploadingFolder(false);
     }
   }
 
@@ -190,6 +248,25 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
       setStatusKind("error");
     } finally {
       setIsStartingTraining(false);
+    }
+  }
+
+  async function startGen5Training() {
+    setIsStartingGen5Training(true);
+    setStatus("Training the Gen 5 motion library from imported FBX clips…");
+    setStatusKind("info");
+    try {
+      const response = await fetch(`${API}/training/gen5/train`, { method: "POST" });
+      if (!response.ok) throw new Error(`Gen 5 training could not start (${response.status}): ${await response.text()}`);
+      const result = await response.json();
+      await refreshTraining();
+      setStatus(result.message ?? "Gen 5 motion-library training started.");
+      setStatusKind("success");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Gen 5 training could not start.");
+      setStatusKind("error");
+    } finally {
+      setIsStartingGen5Training(false);
     }
   }
 
@@ -327,6 +404,8 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
 
 
   return {trainingStatus,motionDatasets,trainingLabel,setTrainingLabel,trainingFile,setTrainingFile,
+    trainingFolderFiles,setTrainingFolderFiles,rigProfile,setRigProfile,isUploadingFolder,
+    isStartingGen5Training,startGen5Training,trainingFolderInput,addTrainingFolder,
     isUploadingTrainingData,trainingFileInput,addTrainingFile,mixamoSearch,setMixamoSearch,
     searchMixamoCatalog,isLoadingMixamo,mixamoCatalogLoaded,mixamoClips,mixamoBusyFilename,
     useMixamoClip,startLocalTraining,isStartingTraining,removeTrainingDataset,
@@ -340,6 +419,8 @@ export function useTraining(setStatus:(s:string)=>void,setStatusKind:(s:"info"|"
 
 export function TrainingPage({tools,tryClip}:{tools:ReturnType<typeof useTraining>;tryClip:(clip:MotionDataset)=>void}) {
   const {trainingStatus,motionDatasets,trainingLabel,setTrainingLabel,trainingFile,setTrainingFile,
+    trainingFolderFiles,setTrainingFolderFiles,rigProfile,setRigProfile,isUploadingFolder,
+    isStartingGen5Training,startGen5Training,trainingFolderInput,addTrainingFolder,
     isUploadingTrainingData,trainingFileInput,addTrainingFile,mixamoSearch,setMixamoSearch,
     searchMixamoCatalog,isLoadingMixamo,mixamoCatalogLoaded,mixamoClips,mixamoBusyFilename,
     useMixamoClip,startLocalTraining,isStartingTraining,removeTrainingDataset,
@@ -350,7 +431,7 @@ export function TrainingPage({tools,tryClip}:{tools:ReturnType<typeof useTrainin
   const [page,setPage]=useState(0);
   const [source,setSource]=useState("Local FBX");
   const second=trainingStatus?.gen3;
-  const busy=trainingStatus?.status==="training" || isStartingTraining;
+  const busy=trainingStatus?.status==="training" || isStartingTraining || isStartingGen5Training || isUploadingTrainingData || isUploadingFolder;
   const gen2Reason = !trainingStatus
     ? "Waiting for the training service."
     : !second?.can_train
@@ -378,6 +459,25 @@ export function TrainingPage({tools,tryClip}:{tools:ReturnType<typeof useTrainin
         <button className="secondary" onClick={reload}><RefreshCw/> Refresh</button></div>
       <div className="training-layout">
         <div className="train-side">
+          <section>
+            <h2><Cpu/> Gen 5 · Learn new motions</h2>
+            <p>Train a compact motion adapter from the local library. New prompts are enabled only when the imported clips have a close label match.</p>
+            <small>CUDA is used when available. Noisy clips are filtered and the current adapter stays active if validation rejects a candidate.</small>
+            <small>{trainingStatus?.gen5?.library?.ready
+              ? `Learned from ${trainingStatus.gen5.library.clips ?? 0} clips${trainingStatus.gen5.library.stale ? " · new library clips need retraining" : " · library current"}`
+              : "No expanded motion library trained yet."}</small>
+            {trainingStatus?.gen5?.library?.metrics && <small className="training-device">
+              {trainingStatus.gen5.library.metrics.device} · pose validation {trainingStatus.gen5.library.metrics.angle_mae.toFixed(3)} rad · root {trainingStatus.gen5.library.metrics.root_mae.toFixed(3)} m · filtered {trainingStatus.gen5.library.metrics.skipped ?? 0} noisy clips
+            </small>}
+            {!!trainingStatus?.gen5?.library?.skipped_examples?.length && <small className="training-warning">
+              Filtered example: {trainingStatus.gen5.library.skipped_examples[0].label} · {trainingStatus.gen5.library.skipped_examples[0].error}
+            </small>}
+            {trainingStatus?.gen5?.library?.training==="training" && <progress aria-label="Gen 5 motion-library training" max="1" value={trainingStatus.gen5.library.progress}/>}
+            <button className="primary" disabled={busy || !trainingStatus?.dataset_count || !second?.can_train}
+              onClick={()=>void startGen5Training()}>
+              {isStartingGen5Training || trainingStatus?.gen5?.library?.training==="training" ? "Training Gen 5…" : "Train Gen 5 from library"}
+            </button>
+          </section>
           <section>
             {gen2Reason && <small className="training-warning">{gen2Reason}</small>}
             <h2>Gen 3 · Temporal model</h2>
@@ -485,6 +585,33 @@ export function TrainingPage({tools,tryClip}:{tools:ReturnType<typeof useTrainin
           <button className="training-add" onClick={() => void addTrainingFile()} disabled={!trainingFile || isUploadingTrainingData || !trainingStatus?.blender_available}>
             {isUploadingTrainingData ? "Importing FBX..." : "Add FBX to dataset"}
           </button>
+          <div className="training-folder-import">
+            <label className="field-label">Source rig profile
+              <select className="training-label" value={rigProfile} onChange={(event)=>setRigProfile(event.target.value as typeof rigProfile)}>
+                <option value="auto">Auto-detect Mixamo / Unity / Unreal</option>
+                <option value="mixamo">Mixamo</option>
+                <option value="unity">Unity Humanoid</option>
+                <option value="unreal">Unreal Mannequin / Manny</option>
+              </select>
+            </label>
+            <input ref={trainingFolderInput} className="training-file" aria-label="Choose an FBX folder" type="file" multiple accept=".fbx"
+              style={{display:"none"}}
+              onChange={(event)=>setTrainingFolderFiles(Array.from(event.target.files ?? []).filter((file)=>file.name.toLowerCase().endsWith(".fbx")))} />
+            <button className="secondary" type="button" disabled={busy || !trainingStatus?.blender_available}
+              onClick={()=>{const input=trainingFolderInput.current;if(input){input.setAttribute("webkitdirectory","");input.click();}}}><FolderOpen/> Choose FBX folder</button>
+            {trainingFolderFiles.length>0 && <>
+              <small>{trainingFolderFiles.length} FBX files selected. Folder names and filenames are used to suggest motion labels.</small>
+              <div className="training-folder-preview">{trainingFolderFiles.slice(0,4).map((file)=>
+                <small key={(file as File & {webkitRelativePath?:string}).webkitRelativePath || file.name}>
+                  {(file as File & {webkitRelativePath?:string}).webkitRelativePath || file.name}
+                </small>)}
+                {trainingFolderFiles.length>4 && <small>and {trainingFolderFiles.length-4} more…</small>}
+              </div>
+            </>}
+            <button className="training-add" onClick={()=>void addTrainingFolder()} disabled={!trainingFolderFiles.length || busy || !trainingStatus?.blender_available}>
+              {isUploadingFolder ? "Importing folder…" : "Import folder to motion library"}
+            </button>
+          </div>
 
             </>:<>
           <div className="mixamo-browser">
@@ -537,7 +664,7 @@ export function TrainingPage({tools,tryClip}:{tools:ReturnType<typeof useTrainin
           <label className="search"><Search/><input placeholder="Search by motion or source file" aria-label="Search local motion clips" value={motionDatasetSearch} onChange={e=>{setPage(0);setMotionDatasetSearch(e.target.value)}}/></label>
           <div className="clip-row labels"><span>Motion</span><span>Frames</span><span>FPS</span><span>Actions</span></div>
           {results.map(d=><div className="clip-row" key={d.id}>
-            <div><b>{d.label}</b><small title={d.source_name}>{d.source_name}</small></div>
+            <div><b>{d.label}</b><small title={d.source_name}>{d.source_name}</small>{d.description && <small>{d.description}</small>}</div>
             <span>{d.frame_count}</span><span>{d.source_fps.toFixed(0)}</span>
             <div><button title={"Use in studio: "+d.label} onClick={()=>tryClip(d)}><ArrowUpRight/></button>
             <button disabled={busy} title={"Remove "+d.label} onClick={()=>removeTrainingDataset(d)}><Trash2/></button></div>

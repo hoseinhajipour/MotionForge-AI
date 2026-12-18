@@ -3,22 +3,29 @@ from pathlib import Path
 demo="""import argparse
 from pathlib import Path
 import numpy as np
-from gen5 import Gen5
+from gen5 import Gen5,Gen5Library
 from skeleton import CANONICAL_JOINTS
 p=argparse.ArgumentParser()
 p.add_argument('text',nargs='?',default='walk while waving')
 p.add_argument('--seed',type=int,default=5)
 p.add_argument('--seconds',type=float,default=4)
 a=p.parse_args()
-net=Gen5(Path(__file__).with_name('gen5.npz'))
-b,r,plan=net.generate(a.text,a.seconds,30,a.seed)
+weights=Path(__file__).with_name('gen5.npz')
+net=Gen5(weights)
+try:
+    b,r,plan=net.generate(a.text,a.seconds,30,a.seed)
+except ValueError:
+    adapter=Path(__file__).with_name('gen5_library.npz')
+    if not adapter.is_file(): raise
+    b,r,plan=Gen5Library(adapter).generate(a.text,a.seconds,30,a.seed)
 np.savez_compressed('motion.npz',body_rotations=b,root_translation=r,fps=30,canonical_joints=CANONICAL_JOINTS)
 print(plan,b.shape)
 """
 check="""from gen5 import Gen5,BASE,GEST,parse
+from pathlib import Path
 import numpy as np,sys
 def guard(event,args):
-    if event=='open' and str(args[0]).endswith(('.npz','.db','.fbx','.glb')) and str(args[0])!='gen5.npz':
+    if event=='open' and str(args[0]).endswith(('.npz','.db','.fbx','.glb')) and Path(args[0]).name not in ('gen5.npz','gen5_library.npz'):
         raise RuntimeError(args[0])
 sys.addaudithook(guard)
 net=Gen5('gen5.npz')
@@ -34,6 +41,8 @@ print('48 combinations OK')
 out=Path('storage/Gen5-Standalone.zip')
 with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
     z.write('storage/local_model/gen5.npz','gen5.npz')
+    adapter=Path('storage/local_model/gen5_library.npz')
+    if adapter.is_file():z.write(adapter,'gen5_library.npz')
     for s in ('gen5','skeleton'):z.write('motionforge/'+s+'.py',s+'.py')
     z.writestr('generate.py',demo)
     z.writestr('requirements.txt','numpy>=1.26\nscipy>=1.13\n')

@@ -1,4 +1,5 @@
 import {autoRig} from "./autoRig";
+import {scanFacialLandmarks,type FaceImageAsset} from "./scanFacialLandmarks";
 import {FacialRetarget} from "./FacialRetarget";
 import {canonicalFace,faceBonePose,faceBones,loadFaceConfig,type FaceConfig,type FacePreview} from "./facialRig";
 import {prepareIK} from "./ik";
@@ -27,6 +28,7 @@ type Character = {
     skeleton?: { bone_count: number; bone_names: string[] };
     facial_blend_shapes: string[];
     facial_bones?: string[];
+    external_images?: string[];
     rig_version?: number;
     created_at?: string;
     missing_external_images?: string[];
@@ -58,6 +60,8 @@ export type Motion = {
   id: string;
   emotion: string;
   emotion_intensity: number;
+  emotion_inferred_from_prompt?: boolean;
+  inferred_emotions?: string[];
   style: string;
   fps: number;
   speed?: number;
@@ -143,6 +147,7 @@ function CharacterModel({ capture,profile,faceConfig,facePreview, url, motion, r
   const boneRestRotations = useRef(new Map<THREE.Bone, THREE.Quaternion>());
   const boneRestPositions = useRef(new Map<THREE.Bone, THREE.Vector3>());
   const scene=useMemo(()=>cloneSkin(gltf.scene),[gltf.scene]);
+  const faceHeight=useMemo(()=>new THREE.Box3().setFromObject(scene).getSize(new THREE.Vector3()).y,[scene]);
   const invalidate = useThree(state => state.invalidate);
   useEffect(() => {invalidate();},[invalidate,row,index,bonesVisible,motion]);
   const solver=useMemo(()=>motion?prepareIK(scene,motion,profile):null,[scene,motion,profile]);
@@ -224,6 +229,10 @@ function CharacterModel({ capture,profile,faceConfig,facePreview, url, motion, r
     });
     const byName=new Map<string,THREE.Bone>();
     scene.traverse(object=>{if((object as THREE.Bone).isBone)byName.set(object.name,object as THREE.Bone);});
+    for(const [name,offset] of Object.entries(faceConfig.boneOffsets??{})){
+      const bone=byName.get(name),rest=bone&&boneRestPositions.current.get(bone);
+      if(bone&&rest)bone.position.set(rest.x+offset.x*faceHeight,rest.y+offset.y*faceHeight,rest.z+offset.z*faceHeight);
+    }
     facialRestRotations.current.forEach((rest,bone)=>{
       const local=new Map<string,number>();
       for(const [channel,target] of Object.entries(faceConfig.bones))if(target===bone.name)local.set(channel,values.get(channel)??0);
@@ -335,7 +344,7 @@ function App() {
   const [deletingAnimationId, setDeletingAnimationId] = useState<string | null>(null);
   const [motion, setMotion] = useState<Motion | null>(null);
   const [facePreview,setFacePreviewState]=useState<FacePreview|null>(null);
-  const [faceWizard,setFaceWizard]=useState<{id:string;step:0|1|2;preparing?:boolean}|null>(null);
+  const [faceWizard,setFaceWizard]=useState<{id:string;step:0|1|2;preparing?:boolean;scanDetected?:number;scanConfidence?:number}|null>(null);
   const [playing, setPlaying] = useState(false);
   const [prompt, updatePrompt] = useState("");
   const promptChanged = useRef(false);
@@ -481,7 +490,17 @@ function App() {
     try{
       const source=await fetch(API+"/characters/"+model.id+"/model.glb",{cache:"no-store"});
       if(!source.ok)throw Error("Could not read the selected character.");
-      const raw=await source.arrayBuffer(),rigged=autoRig(raw);
+      const raw=await source.arrayBuffer();
+      const faceAssets:FaceImageAsset[]=[];
+      for(const path of model.manifest.external_images??[]){
+        const segments=path.replace(/\\/g,"/").split("/").filter(Boolean);
+        if(segments.includes(".."))continue;
+        const asset=await fetch(`${API}/characters/${model.id}/${segments.map(encodeURIComponent).join("/")}`);
+        if(asset.ok)faceAssets.push({name:segments.join("/"),blob:await asset.blob()});
+      }
+      let scan:Awaited<ReturnType<typeof scanFacialLandmarks>>|undefined;
+      try{scan=await scanFacialLandmarks(raw,faceAssets)}catch{scan=undefined}
+      const rigged=autoRig(raw,scan);
       if(rigged===raw)throw Error("The selected character is not an unskinned GLB mesh.");
       const form=new FormData();
       form.append("file",new File([rigged],model.name,{type:"model/gltf-binary"}));
@@ -492,7 +511,7 @@ function App() {
       setCharacters(current=>current.map(item=>item.id===model.id?updated:item));
       setCharacter(updated);
       setFaceDraft(null);
-      setFaceWizard({id:model.id,step:0});
+      setFaceWizard({id:model.id,step:0,scanDetected:scan?.detected??0,scanConfidence:scan?.confidence??0});
       setProject(current=>current?.character_id===model.id?{...current,name:model.name}:current);
       await refreshProjects();
       void createThumbnail(updated);
@@ -771,7 +790,10 @@ function App() {
     });
     try {
       const raw=await file.arrayBuffer()
-      const rigged=autoRig(raw)
+      const faceAssets=files.filter(item=>item!==file).map(item=>({name:item.webkitRelativePath||item.name,blob:item}));
+      let scan:Awaited<ReturnType<typeof scanFacialLandmarks>>|undefined;
+      try{scan=await scanFacialLandmarks(raw,faceAssets)}catch{scan=undefined}
+      const rigged=autoRig(raw,scan)
       form.append("file",rigged===raw?file:new File([rigged],file.name,{type:"model/gltf-binary"}))
       const response = await fetch(`${API}/characters/import`, { method: "POST", body: form });
       if (!response.ok) throw new Error(`Import failed (${response.status}): ${await response.text()}`);
@@ -788,7 +810,7 @@ function App() {
       void createThumbnail(item);
       setStatus(`${file.name} imported${raw===rigged?"":" with automatic body rig"}. Creating model thumbnail...`);
       setStatusKind("success");
-      if(rigged!==raw){setTab("Face");setFaceWizard({id:item.id,step:0});}
+      if(rigged!==raw){setTab("Face");setFaceWizard({id:item.id,step:0,scanDetected:scan?.detected??0,scanConfidence:scan?.confidence??0});}
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Character import failed.");
       setStatusKind("error");
@@ -990,7 +1012,11 @@ function App() {
       setMotion(generated);
       setCurrentFrame(0);
       setPlaying(!bind);
-      setStatus(generated.warnings?.[0] ?? `Generated ${generated.frame_count} frames (${generated.provider}).`);
+      const activeChannels=[generated.available_channels.body?"body":null,generated.available_channels.facial?"face":null].filter(Boolean).join(" and ");
+      const inferredMood=generated.emotion_inferred_from_prompt
+        ? `Prompt mood “${generated.inferred_emotions?.join(", ")||generated.emotion}” applied to ${activeChannels||"animation"}. `
+        : "";
+      setStatus(`${inferredMood}${generated.warnings?.[0] ?? `Generated ${generated.frame_count} frames (${generated.provider}).`}`);
       setStatusKind("success");
       setProjects((previous) => previous.map((item) => item.id === project.id
         ? { ...item, animation_count: item.animation_count + 1 }
@@ -1251,7 +1277,7 @@ function App() {
             <div className="field-grid">
           <label>Emotion
             <select aria-label="Emotion" value={emotion} onChange={(event) => setEmotion(event.target.value)}>
-              {["Neutral", "Angry", "Extremely angry", "Happy", "Laughing", "Evil laughter", "Sad", "Crying", "Fear", "Surprise", "Confusion", "Disgust", "Embarrassment", "Suspicion", "Excitement", "Pain", "Sleepiness"].map((item) => <option key={item} value={item}>{item}</option>)}
+              {["Neutral", "Angry", "Extremely angry", "Happy", "Laughing", "Evil laughter", "Sad", "Crying", "Fear", "Surprise", "Confusion", "Disgust", "Embarrassment", "Suspicion", "Excitement", "Pain", "Sleepiness"].map((item) => <option key={item} value={item}>{item==="Neutral"?"Auto from prompt (Neutral if none)":item}</option>)}
             </select>
           </label>
           <label>Animation style
@@ -1279,7 +1305,7 @@ function App() {
             {character?.manifest.missing_external_images?.length ? <p>Missing textures: {character.manifest.missing_external_images.join(", ")}</p>:null}
           </div>
           <div className="create-footer">
-            {motion && motion.provider!=="bind-pose" && (motion.emotion!==emotion || motion.style!==style || (emotion!=="Neutral" && Math.round(motion.emotion_intensity*100)!==emotionIntensity)) &&
+            {motion && motion.provider!=="bind-pose" && ((motion.emotion!==emotion && !(emotion==="Neutral"&&motion.emotion_inferred_from_prompt)) || motion.style!==style || (emotion!=="Neutral" && Math.round(motion.emotion_intensity*100)!==emotionIntensity)) &&
               <small>Generate again to apply changes. Export uses the current animation.</small>}
             {!project ? <small>Select a project to generate motion.</small> : bodyEnabled && !boneNames.length ? <small>Body animation requires a rigged character.</small> : null}
             {keys.length>0 && <small>Save or reset changes in Pose editor first.</small>}
@@ -1302,8 +1328,8 @@ function App() {
           <div className="wizard-content">
             {faceWizard.step===0?<div className="wizard-stage"><span className="wizard-icon"><Bone/></span>
               <h3>{faceWizard.preparing?"Preparing the character":"Body rig complete"}</h3>
-              <p>{faceWizard.preparing?"Finding the skeleton and fitting skin weights…":"The humanoid body rig is ready. Face landmarks and separate eye meshes are detected automatically in the next step."}</p>
-              <div className="wizard-metrics"><span><b>{boneNames.length}</b> body, finger and face joints</span><span><b>{character.manifest.capabilities?.facial_blend_shapes?character.manifest.facial_blend_shapes.length:0}</b> source blend shapes</span></div>
+              <p>{faceWizard.preparing?"Finding the skeleton, scanning facial landmarks and fitting skin weights…":faceWizard.scanDetected&&faceWizard.scanDetected>=80?`Scanned ${faceWizard.scanDetected} facial surface points and baked expression targets from the generated facial bones. Review the face mapping and run the preview test next.`:"The face scan could not anchor enough surface points. The rig and fallback facial targets are ready; review their placement and correct any channel manually."}</p>
+              <div className="wizard-metrics"><span><b>{boneNames.length}</b> body, finger and face joints</span><span><b>{character.manifest.facial_blend_shapes.length}</b> facial blend shapes</span><span><b>{faceWizard.scanDetected??0}</b> face points mapped</span></div>
             </div>:faceWizard.step===1?<FacialRetarget key={rigId+"-wizard-map"} id={rigId} url={glbUrl} bones={modelFaceBones} morphs={modelFaceShapes} config={faceConfig} onChange={updateFaceConfig} onPreview={setFacePreviewState}/>:<div className="wizard-test">
               <div className="wizard-test-intro"><span className="wizard-icon"><Smile/></span><div><h3>Test facial animation</h3><p>Preview emotion, eye direction and a short spoken line on the character.</p></div></div>
               <FacialRetarget key={rigId+"-wizard-test"} id={rigId} url={glbUrl} bones={modelFaceBones} morphs={modelFaceShapes} config={faceConfig} onChange={updateFaceConfig} onPreview={setFacePreviewState} mode="test"/>

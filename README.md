@@ -63,6 +63,10 @@ The Animation Studio exposes editable duration, frame rate, emotion, intensity, 
 
 Imported models receive a generated thumbnail and a default project. Rename or delete models and projects from the sidebar; generated animations are saved to the selected project and can be reloaded from its history.
 
+### Automatic facial setup
+
+Import an unrigged, upright humanoid GLB to open the setup wizard. The scanner checks four horizontal views, anchors detected face landmarks back onto the mesh, adds body, finger, eye, brow, jaw, and lip joints, then bakes 15 core ARKit-named expression targets from those facial controls. Separate mesh parts in the same character follow the generated skeleton. The wizard lets you review mappings and move facial pivots, then preview expressions, gaze, and text-to-viseme lip sync. The first scan downloads the pinned 3.6 MiB MediaPipe Face Landmarker bundle into `storage/models` if it is missing, and verifies its SHA-256 before use. Expression quality depends on the source face topology; a texture-painted mouth cannot gain new interior geometry from vertex deformation alone.
+
 ## Personal local motion model
 
 Install Blender locally; the backend detects versioned installs under Program Files and LocalAppData. Set `BLENDER_EXECUTABLE` if Blender is installed elsewhere. In **Local AI Training**, select a motion label, add an FBX animation, and repeat to grow your dataset. Select **Train / update local model** to train the compact NumPy neural model on this machine. No FBX files or training data are sent to a cloud service. By default, matching prompts use the clip library and unmatched prompts use procedural animation. Enable **Advanced settings → Neural generation** (API field `use_neural_model`) to synthesize body movement directly from the trained weights. This experimental model uses hashed words and time features. Start with short prompts close to training labels. Older weights retain their original tokenizer. Retrain for the new Persian aliases and consistent meter units. The API defaults to one OpenBLAS thread unless OPENBLAS_NUM_THREADS is already set.

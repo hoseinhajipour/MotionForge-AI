@@ -1,6 +1,6 @@
 import numpy as np
 
-from animation.expression import express_body, facial_expression
+from animation.expression import express_body, express_hands, facial_expression, resolve_prompt_emotion
 
 from rigging.canonical_skeleton import CANONICAL_JOINTS, FACE_CHANNELS
 
@@ -24,6 +24,7 @@ def generate_procedural_motion(
     seamless_loop: bool,
     seed: int,
 ) -> dict:
+    emotion = resolve_prompt_emotion(prompt, emotion)
     rng = np.random.default_rng(seed)
     t = max(1, int(round(duration * fps)))
     phase = np.linspace(0.0, 1.0, t, dtype=np.float32)
@@ -96,6 +97,8 @@ def generate_procedural_motion(
 
         data = {"body_rotations":body}
         express_body(data, emotion, intensity, style, fps, loop=seamless_loop)
+        if hand_animation:
+            express_hands(data, emotion, intensity)
 
     if facial_animation:
         facial_expression(face, phase, text, emotion, intensity, style)

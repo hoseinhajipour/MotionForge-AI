@@ -32,7 +32,8 @@ $backendUrl = "http://127.0.0.1:8010/api/system/health"
 $statusUrl = "http://127.0.0.1:8010/api/training/status"
 if (Test-LocalUrl $backendUrl) {
     $current = Invoke-RestMethod $statusUrl -TimeoutSec 30
-    if ($null -eq $current.gen5 -or ($current.gen5.ready -and $current.provider -ne "gen5")) {
+    $hasGen5Library = $current.gen5 -and ($current.gen5.PSObject.Properties.Name -contains "library")
+    if ($null -eq $current.gen5 -or -not $hasGen5Library -or ($current.gen5.ready -and $current.provider -ne "gen5")) {
         $listener = Get-NetTCPConnection -State Listen -LocalPort 8010 -LocalAddress 127.0.0.1
         $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener.OwningProcess)"
         $savedId = Get-Content (Join-Path $runDir "backend.pid") -ErrorAction SilentlyContinue
@@ -43,7 +44,7 @@ if (Test-LocalUrl $backendUrl) {
         if ($current.status -eq "training" -or (Get-NetTCPConnection -LocalPort 8010 -State Established -ErrorAction SilentlyContinue)) {
             throw "MotionForge is busy. Relaunch after active work finishes to update the API."
         }
-        Write-Host "Restarting the outdated MotionForge API for Gen 5."
+        Write-Host "Restarting the outdated MotionForge API for current model routes."
         Stop-Process -Id $owner.ProcessId -ErrorAction Stop
         Wait-Process -Id $owner.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
     }

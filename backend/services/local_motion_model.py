@@ -138,7 +138,8 @@ def _gen2(path, stamp, signature):
 
 def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_motion,
                           model_path: Path | None = None, speed=1.0, exact_clip=False,
-                          gen2_path=None, guided=False, seamless_loop=False, gen3_path=None, gen4_path=None, seed=0, gen5_path=None):
+                          gen2_path=None, guided=False, seamless_loop=False, gen3_path=None, gen4_path=None,
+                          seed=0, gen5_path=None, gen5_library_path=None):
     n = max(1, int(round(duration * fps)))
     net = _gen2(gen2_path,gen2_path.stat().st_mtime_ns,dataset_signature(datasets)) if gen2_path else None
     timeline = None
@@ -150,15 +151,32 @@ def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_
         return _read_clip(path,size)
     if gen5_path or gen4_path:
         if gen5_path:
-            from motionforge.gen5 import load
+            from motionforge.gen5 import load,load_library
         else:
             from motionforge.gen4 import load
         path = gen5_path or gen4_path
         decoder = load(path,path.stat().st_mtime_ns)
-        rotations,root,timeline = decoder.generate(prompt,duration,fps,seed,seamless_loop)
+        source_id = None
+        library = None
+        if gen5_path and gen5_library_path and gen5_library_path.is_file():
+            try:
+                library = load_library(gen5_library_path,gen5_library_path.stat().st_mtime_ns)
+            except (OSError,ValueError,KeyError):
+                # Keep the original Gen 5 vocabulary usable if an adapter file is damaged.
+                library = None
+        if library and library.select(prompt,seed) is not None:
+            rotations,root,timeline = library.generate(prompt,duration,fps,seed,seamless_loop,speed)
+            source_id = timeline.get("source_dataset_id")
+        else:
+            try:
+                rotations,root,timeline = decoder.generate(prompt,duration,fps,seed,seamless_loop)
+            except ValueError:
+                if not library:
+                    raise
+                rotations,root,timeline = library.generate(prompt,duration,fps,seed,seamless_loop,speed)
+                source_id = timeline.get("source_dataset_id")
         timeline["playback_speed"] = speed
         n = len(root)
-        source_id = None
     elif gen3_path:
         from .plan_gen3 import plan
         from .gen3 import refine
@@ -240,6 +258,7 @@ def generate_local_motion(prompt, datasets, duration, fps, hand_animation, root_
         result["timeline"] = timeline
     if gen5_path or gen4_path:
         result["running_cycle"] = timeline["gait"]
+        result["source_dataset_id"] = source_id
         return result,"gen5" if gen5_path else "gen4"
     if gen3_path:
         result["contact_probability"] = contacts

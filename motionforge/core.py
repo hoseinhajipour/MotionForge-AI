@@ -10,8 +10,8 @@ from .skeleton import CANONICAL_JOINTS
 
 _J = len(CANONICAL_JOINTS)
 _TARGET = _J * 3 + 3
-_ACTIONS = set("attack block bow catch clap clench crawl dance dodge fall gesture grab jump kick kneel punch reach run sit stand stomp step throw turn walk wave".split())
-_STOP = set("a an and are character for in is of the to with شخصیت کاراکتر حرکت با به در و".split())
+_ACTIONS = set("attack aim block bow catch clap clench crawl dance dodge fall gesture grab jump kick kneel punch reach run sit stand stomp step throw turn walk wave fire shoot reload salute slide climb swim sneak roll push pull open close hit die".split())
+_STOP = set("a an and are be been being can could do does doing character clip animation animations movement motion please make create generate perform someone person for from in is of the to with while then after before into onto as at by you your it they he she search cues source rig metadata profile coverage mapped joints full body شخصیت کاراکتر حرکت با به در و لطفا لطفاً".split())
 _FORMS = {
     "walk": "walking walks walked", "run": "running runn runs ran",
     "jump": "jumping jumps jumped", "dance": "dancing danc dances danced",
@@ -51,8 +51,33 @@ _EXTRA.update({
     "answer": "answers answering answered",
     "door": "doors درب", "cabinet": "cabinets", "refrigerator": "fridge refrigerators",
     "button": "buttons", "switch": "switches", "phone": "phones", "bottle": "bottles",
+    "aim": "aims aiming target targeting نشانه نشانهگیری",
+    "shoot": "shoots shooting fire firing شلیک",
+    "reload": "reloading reloads rearm بارگذاری",
+    "fire": "firing fires shoot shooting شلیک",
+    "salute": "saluting salutes سلام نظامی احترام",
+    "dodge": "dodges dodging evade evasion جاخالی گریختن",
+    "climb": "climbs climbing بالا رفتن",
+    "slide": "slides sliding سر خوردن",
+    "sneak": "sneaks sneaking stealth پنهانی",
+    "lie": "lying lies lay درازکش دراز کشیدن",
+    "kneel": "kneeling kneels زانو زدن",
+    "die": "dies dying death dead defeated defeat مردن مرگ",
+    "hit": "hits hitting impact struck strike ضربه برخورد",
+    "fight": "fighting fights combat combatant مبارزه",
+    "block": "blocking blocks defend defense guard دفاع",
+    "attack": "attacking attacks assault combat حمله",
+    "sprint": "sprinting sprinting running fast quickly دویدن سریع",
+    "stroll": "strolling walking walk آرام قدمزدن",
+    "evade": "evading evasion dodge dodging فرار جاخالی",
+    "laugh": "laughing laughs laughter خندیدن خنده",
+    "cry": "crying cries tears گریه",
+    "angry": "anger angrily furious enraged خشم عصبانی خشمگین",
+    "happy": "happiness joyful joy cheerful شادی خوشحال",
+    "sad": "sadness unhappy sorrowful غم ناراحت غمگین",
+    "surprised": "surprise shocked astonished متعجب شگفتزده",
 })
-_ACTIONS.update("open close enter exit hold place put lift drop press answer".split())
+_ACTIONS.update("open close enter exit hold place put lift drop press answer aim reload fire shoot salute dodge climb slide sneak lie die hit fight sprint stroll evade laugh cry angry happy sad surprised".split())
 _ALIASES = {**_LEGACY, **{w: k for k, words in _EXTRA.items() for w in words.split()}}
 _OPPOSITE = dict(left="right", right="left", forward="backward", backward="forward",
                  fast="slow", slow="fast")
@@ -125,30 +150,36 @@ def _best_dataset(prompt, datasets):
     # ones ("walk", "idle"), so weight every shared token by inverse document
     # frequency before measuring cosine similarity.
     labels = [_tokens(item["label"]) for item in datasets]
+    search_texts = [
+        _tokens(" ".join(part for part in (
+            item.get("label", ""), item.get("description", ""), item.get("source_name", "")
+        ) if part))
+        for item in datasets
+    ]
     frequencies = Counter()
-    for label in labels:
+    for label in search_texts:
         frequencies.update(label)
-    total = max(1, len(labels))
+    total = max(1, len(search_texts))
     weight = {token: max(np.float32(.05), np.log(1 + total / (1 + frequencies.get(token, 0))))
               for token in words}
     norm_words = float(np.sqrt(sum(value * value for value in weight.values()))) or 1.0
     best, high = None, 0.0
-    for item, label in zip(datasets, labels):
+    for item, label, search_terms in zip(datasets, labels, search_texts):
         if ("sit" in actions and "stand" not in actions and "stand" in label
                 and _transition(item["label"]) == "stand"):
             continue
         if direction and {"stand", "sit"} <= label and _transition(item["label"]) != direction:
             continue
-        shared = words & label
-        if not shared or not conflicts.isdisjoint(label):
+        shared = words & search_terms
+        if not shared or not conflicts.isdisjoint(search_terms):
             continue
         overlap = sum(weight[token] for token in shared)
         norm_label = float(np.sqrt(sum(max(np.float32(.05),
                                            np.log(1 + total / (1 + frequencies.get(token, 0)))) ** 2
-                                       for token in label))) or 1.0
+                                       for token in search_terms))) or 1.0
         score = overlap / (norm_words * norm_label)
         if actions:
-            score = 0.65 * len(actions & label) / len(actions | (label & _ACTIONS)) + 0.35 * score
+            score = 0.65 * len(actions & search_terms) / len(actions | (search_terms & _ACTIONS)) + 0.35 * score
         if score > high:
             best, high = item, score
             if score == 1:
@@ -157,7 +188,10 @@ def _best_dataset(prompt, datasets):
 
 
 def dataset_signature(datasets):
-    ordered = sorted((str(d["id"]), str(d["created_at"]), str(d["label"])) for d in datasets)
+    ordered = sorted((
+        str(d["id"]), str(d["created_at"]), str(d["label"]),
+        str(d.get("description", "")), str(d.get("source_name", "")),
+    ) for d in datasets)
     return hashlib.sha256(repr(ordered).encode("utf-8")).hexdigest()
 
 

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import re
 import shutil
@@ -8,6 +9,9 @@ import uuid
 import logging
 import sys
 import importlib.util
+import threading
+from urllib.request import urlopen
+from functools import lru_cache
 from typing import Literal
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -15,16 +19,19 @@ from urllib.parse import unquote, urlparse
 
 import numpy as np
 from fastapi import APIRouter, BackgroundTasks, UploadFile, File, Form, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response
 from backend.services.export_service import convert_animated_glb
 
 from animation.procedural import generate_procedural_motion
-from animation.expression import express_body
+from animation.expression import express_body, express_hands, resolve_prompt_emotion
 from animation.motion_path import apply_motion_path
 from animation.timeline_compose import compose_timeline, resample
+from motionforge.catalog_text import describe_motion, unique_motion_name
 from backend.core.config import (
     DATA_DIR,
     MAX_MOCAP_VIDEO_BYTES,
+    FACE_LANDMARKER_MODEL,
     MOCAP_DIR,
     POSE_LANDMARKER_MODEL,
 )
@@ -61,6 +68,9 @@ from rigging.canonical_skeleton import CANONICAL_JOINTS, FACE_CHANNELS
 from rigging.constraints import BOUNDS, constrain, apply_keys
 
 router = APIRouter()
+_FACE_LANDMARKER_LOCK = threading.Lock()
+_FACE_LANDMARKER_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+_FACE_LANDMARKER_SHA256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
 
 
 @router.get("/agent/capabilities")
@@ -80,6 +90,8 @@ def agent_capabilities():
             "get_animation": "GET /animations/{animation_id}",
             "project_history": "GET /projects/{project_id}/animations",
             "training_status": "GET /training/status",
+            "import_motion_folder": "POST /training/datasets/batch",
+            "train_gen5_library": "POST /training/gen5/train",
         },
         "generation_limits": {
             "duration_seconds": [0.1, 60],
@@ -104,9 +116,12 @@ def agent_capabilities():
         },
     }
 MAX_FBX_BYTES = 250 * 1024 * 1024
+MAX_FBX_BATCH_BYTES = 2 * 1024 * 1024 * 1024
+MAX_FBX_BATCH_FILES = 50
 LOCAL_MODEL_PATH = DATA_DIR / "local_model" / "motion_model.npz"
 GEN2_PATH = LOCAL_MODEL_PATH.with_name("gen2.npz")
 GEN5_PATH = LOCAL_MODEL_PATH.with_name("gen5.npz")
+GEN5_LIBRARY_PATH = LOCAL_MODEL_PATH.with_name("gen5_library.npz")
 GEN4_PATH = LOCAL_MODEL_PATH.with_name("gen4.npz")
 GEN3_PATH = LOCAL_MODEL_PATH.with_name("gen3.npz")
 
@@ -295,6 +310,8 @@ def local_training_status():
     records = db.query(MotionDatasetRecord).order_by(MotionDatasetRecord.created_at.asc()).all()
     datasets = _dataset_payload(records)
     state = db.get(TrainingStatusRecord,"gen3")
+    library_state = db.get(TrainingStatusRecord,"gen5_library")
+    active_state = db.query(TrainingStatusRecord).filter(TrainingStatusRecord.status=="training").first()
     db.close()
     signature = dataset_signature(datasets)
     info = {"ready":False,"can_train":importlib.util.find_spec("torch") is not None}
@@ -322,32 +339,59 @@ def local_training_status():
             composed["ready"]=True
         except (OSError,ValueError,KeyError):
             composed["error"]="Cannot read Gen 5 model"
+    library = {"ready":False,"training":library_state.status if library_state else "untrained",
+               "progress":float(library_state.progress) if library_state else 0.0,
+               "message":library_state.message if library_state else "Train on the local FBX library to add new motion prompts."}
+    if GEN5_LIBRARY_PATH.is_file():
+        try:
+            from motionforge.gen5 import load_library
+            adapter = load_library(GEN5_LIBRARY_PATH,GEN5_LIBRARY_PATH.stat().st_mtime_ns)
+            library.update(ready=True,clips=adapter.trained_clips,stale=adapter.signature!=signature,
+                           metrics=adapter.metrics,skipped_examples=adapter.skipped_examples)
+        except (OSError,ValueError,KeyError):
+            library["error"]="Cannot read Gen 5 motion-library weights"
+    composed["library"] = library
     model_ready = info["ready"] or standalone["ready"] or composed["ready"]
     status = "ready" if model_ready else "untrained"
-    if state and state.status in ("training","failed"):
-        status = state.status
+    visible_state = active_state or (library_state if library_state and library_state.status=="failed" else state)
+    if visible_state and visible_state.status in ("training","failed"):
+        status = visible_state.status
     return {
         "gen5":composed,
         "gen4":standalone,
         "gen3":info,
         "status": status,
-        "progress": float(state.progress) if state else 0.0,
-        "message": state.message if state else ("Gen 3 ready" if model_ready else "Train Gen 3 with local motion clips."),
+        "progress": float(visible_state.progress) if visible_state else 0.0,
+        "message": visible_state.message if visible_state else ("Gen 5 ready" if composed["ready"] else "Train a motion model with local clips."),
         "dataset_count": len(datasets),
         "model_ready": model_ready,
         "provider": "gen5" if composed["ready"] else "gen4" if standalone["ready"] else "gen3" if model_ready else ("local-library" if datasets else "procedural"),
         "blender_available": find_blender() is not None,
-        "training_device": info.get("metrics",{}).get("device","auto"),
+        "training_device": library.get("metrics",{}).get("device") or info.get("metrics",{}).get("device","auto"),
     }
 
 
-def _process_motion_fbx(blender: str, fbx_path: Path, label: str, dataset_dir: Path) -> list[dict]:
+def _process_motion_fbx(
+    blender: str,
+    fbx_path: Path,
+    label: str,
+    dataset_dir: Path,
+    *,
+    source_name: str | None = None,
+    rig_profile: str = "auto",
+) -> list[dict]:
     extract_path = dataset_dir / "extracted_motion.json"
-    clips = run_fbx_import(blender, fbx_path, extract_path)
+    clips = run_fbx_import(blender, fbx_path, extract_path, rig_profile)
     if extract_path.is_file():
         extract_path.unlink()
     if not clips:
         raise ValueError("No animation actions were found in the FBX file.")
+    source_display = source_name or fbx_path.name
+    name_db = SessionLocal()
+    try:
+        used_names = {str(value) for (value,) in name_db.query(MotionDatasetRecord.label).all()}
+    finally:
+        name_db.close()
     created = []
     for clip_index, clip in enumerate(clips):
         body_values = np.asarray(clip["body_rotations"], dtype=np.float32)
@@ -376,11 +420,19 @@ def _process_motion_fbx(blender: str, fbx_path: Path, label: str, dataset_dir: P
         if len(clips) > 1:
             action_name = str(clip.get("action", "")).strip()
             if action_name:
-                clip_label = f"{label} {action_name[:80]}"
+                clip_label = f"{label} {action_name[:80]}"[:160]
+        clip_label = unique_motion_name(clip_label, source_display, used_names)
+        used_names.add(clip_label)
+        rig_summary = (
+            f"{clip.get('source_profile', 'generic').title()} rig · "
+            f"{clip.get('mapped_joints', 0)} mapped joints · "
+            f"{round(float(clip.get('mapping_confidence', 0)) * 100)}% core coverage"
+        )
         created.append(MotionDatasetRecord(
             id=dataset_id,
-            source_name=fbx_path.name,
+            source_name=source_display,
             label=clip_label,
+            description=describe_motion(clip_label, source_display, rig_summary),
             file_path=str(fbx_path),
             motion_path=str(motion_path),
             frame_count=int(body.shape[0]),
@@ -452,7 +504,11 @@ def import_mixamo_dataset_clip(request: MixamoClipRequest):
 
 
 @router.post("/training/datasets")
-def add_motion_dataset(file: UploadFile = File(...), label: str = Form(...)):
+def add_motion_dataset(
+    file: UploadFile = File(...),
+    label: str = Form(...),
+    rig_profile: Literal["auto", "mixamo", "unity", "unreal"] = Form("auto"),
+):
     blender = find_blender()
     if not blender:
         raise HTTPException(
@@ -483,7 +539,7 @@ def add_motion_dataset(file: UploadFile = File(...), label: str = Form(...)):
                 target.write(chunk)
         if size == 0:
             raise HTTPException(400, "The uploaded FBX file is empty.")
-        result = _process_motion_fbx(blender, fbx_path, clean_label, dataset_dir)
+        result = _process_motion_fbx(blender, fbx_path, clean_label, dataset_dir, rig_profile=rig_profile)
         return {"datasets": result, "message": f"Added {len(result)} local motion clip(s)."}
     except subprocess.TimeoutExpired as error:
         shutil.rmtree(dataset_dir, ignore_errors=True)
@@ -496,6 +552,125 @@ def add_motion_dataset(file: UploadFile = File(...), label: str = Form(...)):
         raise HTTPException(422, f"Could not import FBX motion: {error}") from error
     finally:
         file.file.close()
+
+
+def _infer_motion_label(relative_path: str) -> str:
+    """Use action folders and filenames while ignoring engine/rig packaging folders."""
+    normalized_path = relative_path.replace("\\", "/")
+    path = PurePosixPath(normalized_path)
+    ignored = {
+        "fbx", "animations", "animation", "anim", "motions", "motion", "clips",
+        "mixamo", "unity", "unreal", "ue4", "ue5", "humanoid", "mannequin",
+        "manny", "metahuman", "character", "characters", "skeleton", "rig", "export",
+        "ue", "epic", "take", "clip", "final", "a", "an", "the",
+        "raw", "source", "original", "new", "import", "imports", "retargeted", "preview",
+        "default", "library", "collection", "data", "assets", "content", "game", "locomotion",
+    }
+    parts = list(path.parts)
+    if len(parts) >= 3:
+        parts = parts[1:]  # The selected root folder is packaging context, not an action label.
+    pieces = parts[:-1] + [path.stem]
+    words: list[str] = []
+    for piece in pieces:
+        piece = re.sub(r"([a-z])([A-Z])", r"\1 \2", piece)
+        candidates = re.findall(r"[A-Za-z]+|[0-9]+|[\u0600-\u06FF]+", piece)
+        for word in candidates:
+            clean = word.lower()
+            if clean in ignored or clean in {"v1", "v2", "v3"} or clean.isdigit():
+                continue
+            if clean not in {item.lower() for item in words}:
+                words.append(word)
+    return (" ".join(words[:12]).strip() or path.stem.replace("_", " ").replace("-", " ").strip())[:120]
+
+
+@router.post("/training/datasets/batch")
+def add_motion_dataset_batch(
+    files: list[UploadFile] = File(...),
+    relative_paths: str = Form("[]"),
+    rig_profile: Literal["auto", "mixamo", "unity", "unreal"] = Form("auto"),
+):
+    blender = find_blender()
+    if not blender:
+        raise HTTPException(
+            503,
+            "Blender is required to read FBX animations. Install Blender and set BLENDER_EXECUTABLE, then retry.",
+        )
+    if not files:
+        raise HTTPException(400, "Choose a folder containing FBX animations.")
+    if len(files) > MAX_FBX_BATCH_FILES:
+        raise HTTPException(413, f"Import up to {MAX_FBX_BATCH_FILES} FBX files per batch.")
+    try:
+        submitted_paths = json.loads(relative_paths)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise HTTPException(400, "Invalid folder paths.") from error
+    if not isinstance(submitted_paths, list):
+        raise HTTPException(400, "Invalid folder paths.")
+
+    imported: list[dict] = []
+    failed: list[dict] = []
+    total_bytes = 0
+    processed_files = 0
+    try:
+        for index, file in enumerate(files):
+            processed_files += 1
+            raw_path = str(submitted_paths[index]) if index < len(submitted_paths) else (file.filename or "")
+            relative = raw_path.replace("\\", "/")
+            relative_posix = PurePosixPath(relative)
+            if relative_posix.is_absolute() or ".." in relative_posix.parts:
+                relative = Path(file.filename or "animation.fbx").name
+                relative_posix = PurePosixPath(relative)
+            display_path = relative_posix.as_posix()
+            filename = relative_posix.name
+            if relative_posix.suffix.lower() != ".fbx":
+                failed.append({"file": display_path, "error": "Only FBX animation files can be imported."})
+                continue
+
+            batch_id = str(uuid.uuid4())
+            dataset_dir = DATA_DIR / "motion_datasets" / batch_id
+            dataset_dir.mkdir(parents=True, exist_ok=False)
+            fbx_path = dataset_dir / filename
+            size = 0
+            try:
+                with fbx_path.open("wb") as target:
+                    while True:
+                        chunk = file.file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        total_bytes += len(chunk)
+                        if size > MAX_FBX_BYTES:
+                            raise ValueError("FBX file exceeds the 250 MB upload limit.")
+                        if total_bytes > MAX_FBX_BATCH_BYTES:
+                            raise ValueError("This folder batch exceeds the 2 GB upload limit.")
+                        target.write(chunk)
+                if size == 0:
+                    raise ValueError("The FBX file is empty.")
+                label = _infer_motion_label(display_path)
+                datasets = _process_motion_fbx(
+                    blender,
+                    fbx_path,
+                    label,
+                    dataset_dir,
+                    source_name=display_path,
+                    rig_profile=rig_profile,
+                )
+                imported.extend(datasets)
+            except Exception as error:
+                shutil.rmtree(dataset_dir, ignore_errors=True)
+                failed.append({"file": display_path, "error": str(error)[:500]})
+                if total_bytes > MAX_FBX_BATCH_BYTES:
+                    for remaining in files[index + 1:]:
+                        failed.append({"file": str(remaining.filename or "animation.fbx"),
+                                       "error": "Skipped because the folder batch exceeded the 2 GB limit."})
+                    break
+        return {
+            "datasets": imported,
+            "failed": failed,
+            "message": f"Imported {len(imported)} motion clip(s) from {processed_files - len(failed)} FBX file(s); {len(failed)} file(s) need attention.",
+        }
+    finally:
+        for file in files:
+            file.file.close()
 
 
 @router.delete("/training/datasets/{dataset_id}")
@@ -550,6 +725,38 @@ def train_personal_model(background_tasks: BackgroundTasks, model: Literal["gen3
     db.close()
     background_tasks.add_task(_run_gen2_training, signature, model)
     return {"status": "training", "message": f"Training started with {len(datasets)} motion clip(s)."}
+
+
+@router.post("/training/gen5/train")
+def train_gen5_motion_library(background_tasks: BackgroundTasks):
+    db = SessionLocal()
+    records = db.query(MotionDatasetRecord).order_by(MotionDatasetRecord.created_at.asc()).all()
+    datasets = _dataset_payload(records)
+    if not datasets:
+        db.close()
+        raise HTTPException(400, "Import at least one FBX motion before training Gen 5.")
+    if importlib.util.find_spec("torch") is None:
+        db.close()
+        raise HTTPException(503, "PyTorch is required to train the Gen 5 motion library.")
+    if db.query(TrainingStatusRecord).filter(TrainingStatusRecord.status=="training").first():
+        db.close()
+        raise HTTPException(409, "Another local model training job is already running.")
+    signature = dataset_signature(datasets)
+    state = db.get(TrainingStatusRecord,"gen5_library")
+    if not state:
+        state = TrainingStatusRecord(id="gen5_library",status="training",progress=0.0,
+                                     message="Gen 5 motion-library training queued.")
+        db.add(state)
+    else:
+        state.status="training"
+        state.progress=0.0
+        state.message="Gen 5 motion-library training queued."
+        state.updated_at=datetime.utcnow()
+    db.commit()
+    db.close()
+    background_tasks.add_task(_run_gen2_training,signature,"gen5_library")
+    return {"status":"training","clips":len(datasets),
+            "message":f"Gen 5 motion-library training started with {len(datasets)} clip(s)."}
 
 
 @router.get("/training/mocap/jobs")
@@ -1007,6 +1214,7 @@ def _build_motion(prompt, duration, fps, *, body_animation, facial_animation, ha
                   root_motion, emotion, emotion_intensity, style, seamless_loop, seed, speed,
                   datasets, use_neural_model, gen2, clip_id, bind_pose, exact_clip):
     """Run the local-model -> procedural pipeline for a single prompt window."""
+    emotion = resolve_prompt_emotion(prompt, emotion)
     local_result = None
     if body_animation and not bind_pose and (datasets or use_neural_model or gen2 in ("gen4","gen5")):
         if use_neural_model and not LOCAL_MODEL_PATH.is_file():
@@ -1024,6 +1232,7 @@ def _build_motion(prompt, duration, fps, *, body_animation, facial_animation, ha
                 exact_clip=exact_clip,
                 gen2_path=GEN2_PATH if gen2 in ("text","guided") else None,
                 gen5_path=GEN5_PATH if gen2=="gen5" else None,
+                gen5_library_path=GEN5_LIBRARY_PATH if gen2=="gen5" else None,
                 gen4_path=GEN4_PATH if gen2=="gen4" else None, seed=seed,
                 gen3_path=GEN3_PATH if gen2=="gen3" else None,
                 guided=gen2 == "guided",
@@ -1057,6 +1266,8 @@ def _build_motion(prompt, duration, fps, *, body_animation, facial_animation, ha
             motion[key] = local_motion[key]
         express_body(motion, emotion, emotion_intensity, style, fps, timeline,
                      loop=seamless_loop and not timeline)
+        if body_animation and hand_animation:
+            express_hands(motion, emotion, emotion_intensity)
         if seamless_loop and not timeline:
             for key in ("body_rotations", "root_translation"):
                 if key == "root_translation" and root_motion and motion.get("running_cycle"):
@@ -1136,6 +1347,7 @@ def _generate_segmented(request, datasets, facial_enabled):
         "segments": [
             {
                 "prompt": segment.prompt,
+                "emotion": resolve_prompt_emotion(segment.prompt, request.emotion),
                 "start": segment.start,
                 "end": segment.end,
                 "start_frame": int(round(segment.start * request.fps)),
@@ -1174,6 +1386,22 @@ def generate_animation(request: GenerateRequest):
             db.flush()
 
     manifest = json.loads(character.manifest_json)
+    emotion_control_auto = request.emotion.strip().casefold() in {"", "neutral", "auto", "automatic"}
+    emotion_inferred_from_prompt = False
+    inferred_emotions = []
+    if not request.bind_pose:
+        if request.segments:
+            if emotion_control_auto:
+                segment_emotions = [resolve_prompt_emotion(segment.prompt, request.emotion) for segment in request.segments]
+                inferred_emotions = list(dict.fromkeys(item for item in segment_emotions if item != "Neutral"))
+            emotion_inferred_from_prompt = bool(inferred_emotions)
+        else:
+            resolved_emotion = resolve_prompt_emotion(request.prompt, request.emotion)
+            emotion_inferred_from_prompt = emotion_control_auto and resolved_emotion != "Neutral"
+            if emotion_inferred_from_prompt:
+                inferred_emotions = [resolved_emotion]
+            if resolved_emotion != request.emotion:
+                request = request.model_copy(update={"emotion": resolved_emotion})
     facial_available = has_facial_animation_data(manifest)
     facial_enabled = request.facial_animation and facial_available
     # An explicit null selects library mode. Keep pinned clips and special modes intact.
@@ -1222,6 +1450,8 @@ def generate_animation(request: GenerateRequest):
         "project_id": project.id,
         "captions": [" · ".join(prompts)],
         "emotion": request.emotion,
+        "emotion_inferred_from_prompt": emotion_inferred_from_prompt,
+        "inferred_emotions": inferred_emotions,
         "emotion_intensity": request.emotion_intensity,
         "style": request.style,
         "duration": frame_count / playback_fps / playback_speed,
@@ -1258,6 +1488,81 @@ def generate_animation(request: GenerateRequest):
 @router.get("/rig/limits")
 def rig_limits():
     return BOUNDS
+
+
+@lru_cache(maxsize=1)
+def _face_landmarker():
+    with _FACE_LANDMARKER_LOCK:
+        return _create_face_landmarker()
+
+
+def _create_face_landmarker():
+    try:
+        if not FACE_LANDMARKER_MODEL.is_file():
+            FACE_LANDMARKER_MODEL.parent.mkdir(parents=True, exist_ok=True)
+            temporary = FACE_LANDMARKER_MODEL.with_suffix(FACE_LANDMARKER_MODEL.suffix + ".download")
+            try:
+                with urlopen(_FACE_LANDMARKER_URL, timeout=45) as response:
+                    model_bytes = response.read(16 * 1024 * 1024 + 1)
+                if len(model_bytes) > 16 * 1024 * 1024 or hashlib.sha256(model_bytes).hexdigest() != _FACE_LANDMARKER_SHA256:
+                    raise ValueError("Downloaded face landmark model failed its size or SHA-256 check")
+                temporary.write_bytes(model_bytes)
+                temporary.replace(FACE_LANDMARKER_MODEL)
+            finally:
+                temporary.unlink(missing_ok=True)
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+
+        options = vision.FaceLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=str(FACE_LANDMARKER_MODEL)),
+            running_mode=vision.RunningMode.IMAGE,
+            num_faces=1,
+            min_face_detection_confidence=0.45,
+            min_face_presence_confidence=0.45,
+            output_face_blendshapes=True,
+            output_facial_transformation_matrixes=False,
+        )
+        return mp, vision.FaceLandmarker.create_from_options(options)
+    except Exception as error:
+        raise HTTPException(503, f"Could not load the face landmark model: {error}") from error
+
+
+def _detect_face_landmarks(image_bytes: bytes):
+    if not image_bytes or len(image_bytes) > 16 * 1024 * 1024:
+        raise HTTPException(413, "Face scan image must be between 1 byte and 16 MB")
+    try:
+        import cv2
+
+        image = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("Unsupported or corrupt image")
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        mp, landmarker = _face_landmarker()
+        with _FACE_LANDMARKER_LOCK:
+            result = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(image)))
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(422, f"Could not scan this face image: {error}") from error
+    if not result.face_landmarks:
+        return {"landmarks": [], "blendshapes": {}, "confidence": 0.0, "message": "No face was detected"}
+    face = result.face_landmarks[0]
+    blendshapes = {}
+    if result.face_blendshapes:
+        blendshapes = {item.category_name: float(item.score) for item in result.face_blendshapes[0]}
+    return {
+        "landmarks": [[float(point.x), float(point.y), float(point.z)] for point in face],
+        "blendshapes": blendshapes,
+        "confidence": 1.0,
+    }
+
+
+@router.post("/rig/face-landmarks")
+async def scan_face_landmarks(file: UploadFile = File(...)):
+    """Detect facial landmarks in a rendered front view of a character mesh."""
+    payload = await file.read(16 * 1024 * 1024 + 1)
+    return await run_in_threadpool(_detect_face_landmarks, payload)
 
 
 @router.post("/animations/{animation_id}/pose")

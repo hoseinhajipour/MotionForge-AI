@@ -1,18 +1,78 @@
 import {digits,traceSurface} from "./surfaceRig"
-import {Matrix4,Quaternion,Vector3 as V,Box3} from "three"
+import {Euler,Matrix4,Quaternion,Vector3 as V,Box3} from "three"
+
+const BAKED_FACE_CHANNELS=["jawOpen","mouthSmileLeft","mouthSmileRight","mouthFrownLeft","mouthFrownRight","eyeBlinkLeft","eyeBlinkRight","eyeSquintLeft","eyeSquintRight","browDownLeft","browDownRight","browInnerUp","mouthFunnel","mouthPucker","mouthClose","eyeWideLeft","eyeWideRight"]
 
 function middle(values:number[],fallback:number){
  values.sort((a,b)=>a-b)
  return values.length?values[Math.floor(values.length/2)]:fallback
 }
 
+function bakedFaceDeltas(vertices:V[],indices:Uint16Array,weights:Float32Array,bones:{name:string;parent:number;a:V;b:V}[],meshMatrix:Matrix4,channel:string,height:number){
+ const worlds:Matrix4[]=[]
+ for(const [i,bone] of bones.entries()){
+   const offset=new V(),rotation=new Euler()
+   const side=bone.name.endsWith("Left")?1:-1
+   if(channel==="jawOpen"&&bone.name.endsWith("FaceJaw"))rotation.x=.78
+   if(channel==="jawOpen"&&bone.name.endsWith("FaceUpperLip"))offset.y=height*.016
+   if(channel==="jawOpen"&&bone.name.endsWith("FaceLowerLip"))offset.y=-height*.052
+   if(channel==="jawOpen"&&/FaceMouth(Left|Right)$/.test(bone.name))offset.y=-height*.014
+   if(channel==="mouthSmileLeft"&&bone.name.endsWith("FaceMouthLeft")){rotation.z=-.5;offset.y=height*.03}
+   if(channel==="mouthSmileRight"&&bone.name.endsWith("FaceMouthRight")){rotation.z=.5;offset.y=height*.03}
+   if(channel==="mouthFrownLeft"&&bone.name.endsWith("FaceMouthLeft")){rotation.z=.46;offset.y=-height*.03}
+   if(channel==="mouthFrownRight"&&bone.name.endsWith("FaceMouthRight")){rotation.z=-.46;offset.y=-height*.03}
+   if(channel==="eyeBlinkLeft"&&bone.name.endsWith("FaceEyelidLeft"))offset.y=-height*.038
+   if(channel==="eyeBlinkRight"&&bone.name.endsWith("FaceEyelidRight"))offset.y=-height*.038
+   if(channel==="eyeSquintLeft"&&bone.name.endsWith("FaceEyelidLeft"))offset.y=-height*.019
+   if(channel==="eyeSquintRight"&&bone.name.endsWith("FaceEyelidRight"))offset.y=-height*.019
+   if(channel==="eyeWideLeft"&&bone.name.endsWith("FaceEyelidLeft"))offset.y=height*.034
+   if(channel==="eyeWideRight"&&bone.name.endsWith("FaceEyelidRight"))offset.y=height*.034
+   if(channel==="browDownLeft"&&bone.name.endsWith("FaceBrowLeft"))offset.y=-height*.036
+   if(channel==="browDownRight"&&bone.name.endsWith("FaceBrowRight"))offset.y=-height*.036
+   if(channel==="browInnerUp"&&/FaceBrow(Left|Right)$/.test(bone.name))offset.y=height*.04
+   if((channel==="mouthFunnel"||channel==="mouthPucker")&&/FaceMouth(Left|Right)$/.test(bone.name)){
+     offset.x=-side*height*(channel==="mouthPucker"?.035:.022);offset.z=height*(channel==="mouthPucker"?.065:.045)
+   }
+   if(channel==="mouthClose"&&bone.name.endsWith("FaceLowerLip"))offset.y=height*.03
+   const localOffset=bone.a.clone().sub(bones[bone.parent]?.a??new V()).add(offset)
+   const local=new Matrix4().compose(localOffset,new Quaternion().setFromEuler(rotation),new V(1,1,1))
+   worlds[i]=bone.parent<0?local:worlds[bone.parent].clone().multiply(local)
+ }
+ const inverseMesh=meshMatrix.clone().invert(),skin=worlds.map((world,i)=>world.clone().multiply(new Matrix4().makeTranslation(-bones[i].a.x,-bones[i].a.y,-bones[i].a.z)))
+ const deltas=new Float32Array(vertices.length*3),deformed=new V(),local=new V(),original=new V(),temp=new V(),threshold=height*.000015
+ vertices.forEach((point,i)=>{
+   deformed.set(0,0,0)
+   for(let k=0;k<4;k++){
+     const weight=weights[i*4+k]
+     if(weight>0)deformed.addScaledVector(temp.copy(point).applyMatrix4(skin[indices[i*4+k]]),weight)
+   }
+   original.copy(point).applyMatrix4(inverseMesh)
+   local.copy(deformed).applyMatrix4(inverseMesh).sub(original)
+   if(local.lengthSq()<threshold*threshold)return
+   deltas[i*3]=local.x;deltas[i*3+1]=local.y;deltas[i*3+2]=local.z
+ })
+ return deltas
+}
+
 // Fit in height units. The lateral samples isolate the arms from the head and torso.
-function fit(points:V[],edges:Map<number,Set<number>>){
+type FaceScan={points:(number[]|null)[];confidence:number};
+function fit(points:V[],edges:Map<number,Set<number>>,scan?:FaceScan){
  const box=new Box3().setFromPoints(points),h=box.max.y-box.min.y
  const origin=box.getCenter(new V())
  origin.y=box.min.y
  if(!(h>0))throw Error("Empty mesh")
  const p=points.map(v=>v.clone().sub(origin).divideScalar(h))
+ const scanned=(ids:number[])=>{
+   if(!scan||scan.confidence<.1)return undefined
+   const found=ids.map(id=>scan.points[id]).filter((v):v is number[]=>!!v&&v.length>=3&&v.every(Number.isFinite))
+   if(!found.length)return undefined
+   return found.reduce((sum,v)=>sum.add(new V().fromArray(v)),new V()).multiplyScalar(1/found.length).sub(origin).divideScalar(h)
+ }
+ const eyeAnchors=[scanned([33,133,159,145]),scanned([362,263,386,374])].filter((v):v is V=>!!v).sort((a,b)=>b.x-a.x)
+ const mouthAnchors=[scanned([61]),scanned([291])].filter((v):v is V=>!!v).sort((a,b)=>b.x-a.x)
+ const browAnchors=[scanned([70,63,105,66,107]),scanned([300,293,334,296,336])].filter((v):v is V=>!!v).sort((a,b)=>b.x-a.x)
+ const upperLipAnchor=scanned([13,12,0]),lowerLipAnchor=scanned([14,15,17])
+ const chinAnchor=scanned([152])
  const surfaceFit=traceSurface(p,edges)
  const {left,right,eye}=surfaceFit
  const traced=left&&right
@@ -84,24 +144,30 @@ function fit(points:V[],edges:Map<number,Set<number>>){
  const front=p.filter(v=>v.y>neck&&v.y<neck+size*.7&&Math.abs(v.x)<size*.32).map(v=>v.z).sort((a,b)=>a-b)
  const surface=front[Math.floor(front.length*.94)]??z+size*.4
  const regions:{id:number,c:V,r:V,gain:number}[]=[]
- function region(name:string,x:number,y:number,rx:number,ry:number,gain:number){
+ function region(name:string,x:number,y:number,rx:number,ry:number,gain:number,anchor?:V){
    const offset=eye?Math.max(-size*.125,Math.min(size*.125,eye.y-neck-size*.465)):0
-   const px=eye?x*Math.max(size*.7,Math.min(size*1.3,eye.x/.15)):x*size
-   const py=neck+y*size+offset*Math.min(1,y/.465)
+   const px=anchor?.x??(eye?x*Math.max(size*.7,Math.min(size*1.3,eye.x/.15)):x*size)
+   const py=anchor?.y??(neck+y*size+offset*Math.min(1,y/.465))
    const local=p.filter(v=>Math.abs(v.y-py)<size*.055&&Math.abs(v.x-px)<size*.11).map(v=>v.z).sort((a,b)=>a-b)
-   const c=new V(px,py,(local[Math.floor(local.length*.87)]??surface)-.035*size)
+   const c=anchor?.clone()??new V(px,py,local[Math.floor(local.length*.87)]??surface)
+   c.z-=.025*size
    const id=add("Face"+name,5,c.clone().add(new V(0,0,-size*.155)),c)
    regions.push({id,c,r:new V(rx,ry,.23).multiplyScalar(size),gain})
  }
- region("Jaw",0,.14,.29,.135,4)
+ const mouthCenter=mouthAnchors.length===2?mouthAnchors[0].clone().add(mouthAnchors[1]).multiplyScalar(.5):undefined
+ const jawAnchor=chinAnchor&&mouthCenter?chinAnchor.clone().lerp(mouthCenter,.42):chinAnchor
+ region("Jaw",0,.14,.29,.16,4,jawAnchor)
  for(const sign of [1,-1]){
    const side=sign===1?"Left":"Right"
-   region("Mouth"+side,sign*.105,.255,.09,.062,3)
-   region("Eyelid"+side,sign*.15,.465,.104,.052,3)
-   region("Brow"+side,sign*.15,.56,.14,.055,3)
+   const i=sign===1?0:1
+   region("Mouth"+side,sign*.105,.255,.09,.062,3,mouthAnchors[i])
+   region("Eyelid"+side,sign*.15,.465,.104,.052,3,eyeAnchors[i])
+   region("Brow"+side,sign*.15,.56,.14,.055,3,browAnchors[i])
  }
+ region("UpperLip",0,.255,.17,.047,2.4,upperLipAnchor)
+ region("LowerLip",0,.235,.17,.052,2.4,lowerLipAnchor)
  for(const [i,side] of ["Left","Right"].entries()){
-   const center=surfaceFit.eyeCenters[i]?.clone()??new V((i===0?1:-1)*size*.15,neck+size*.465,surface+size*.07)
+   const center=eyeAnchors[i]?.clone()??surfaceFit.eyeCenters[i]?.clone()??new V((i===0?1:-1)*size*.15,neck+size*.465,surface+size*.07)
    add("Eye"+side,5,center.clone().add(new V(0,0,-size*.025)),center)
  }
  // Blend nearby bone segments, keeping opposite legs separate below the pelvis.
@@ -165,7 +231,7 @@ function fit(points:V[],edges:Map<number,Set<number>>){
 }
 
 // Append skin attributes and inverse bind matrices without re-encoding textures or morphs.
-export function autoRig(data:ArrayBuffer){
+export function autoRig(data:ArrayBuffer,scan?:FaceScan){
  const view=new DataView(data),word=(i:number)=>view.getUint32(i,true)
  if(word(0)!==0x46546c67||word(4)!==2)throw Error("Expected GLB 2.0")
  const end=20+word(12)
@@ -175,11 +241,29 @@ export function autoRig(data:ArrayBuffer){
  const bin=new Uint8Array(data,end+8,word(end))
  const chunks=[bin]
  let size=bin.length
- function append(values:Float32Array|Uint16Array,type:string,count:number){
+ function appendBufferView(values:Float32Array|Uint16Array|Uint32Array){
+   const padding=(4-size%4)%4
+   if(padding){chunks.push(new Uint8Array(padding));size+=padding}
    const bufferView=g.bufferViews.push({buffer:0,byteOffset:size,byteLength:values.byteLength})-1
    chunks.push(new Uint8Array(values.buffer as ArrayBuffer))
    size+=values.byteLength
-   return g.accessors.push({bufferView,type,count,componentType:values instanceof Float32Array?5126:5123})-1
+   return bufferView
+ }
+ function append(values:Float32Array|Uint16Array|Uint32Array,type:string,count:number){
+   const bufferView=appendBufferView(values)
+   const componentType=values instanceof Float32Array?5126:values instanceof Uint32Array?5125:5123
+   return g.accessors.push({bufferView,type,count,componentType})-1
+ }
+ function sparseTarget(values:Float32Array){
+   const vertexCount=values.length/3,active:number[]=[]
+   for(let i=0;i<vertexCount;i++)if(values[i*3]!==0||values[i*3+1]!==0||values[i*3+2]!==0)active.push(i)
+   if(!active.length)return g.accessors.push({type:"VEC3",componentType:5126,count:vertexCount})-1
+   const indices=vertexCount>65535?new Uint32Array(active):new Uint16Array(active)
+   const indexView=appendBufferView(indices)
+   const sparseValues=new Float32Array(active.length*3)
+   active.forEach((vertex,i)=>sparseValues.set(values.subarray(vertex*3,vertex*3+3),i*3))
+   const valueView=appendBufferView(sparseValues)
+   return g.accessors.push({type:"VEC3",componentType:5126,count:vertexCount,sparse:{count:active.length,indices:{bufferView:indexView,componentType:vertexCount>65535?5125:5123},values:{bufferView:valueView}}})-1
  }
  const scene=g.scenes[g.scene??0],seen=new Set<number>(),points:V[]=[]
  const parts:{prim:any,vertices:V[],matrix:Matrix4,node:any}[]=[]
@@ -239,7 +323,8 @@ export function autoRig(data:ArrayBuffer){
    }
    base+=vertices.length
  }
- const {bones,weights}=fit(points,edges)
+ const {bones,weights}=fit(points,edges,scan)
+ const rigHeight=new Box3().setFromPoints(points).getSize(new V()).y
  const joints=bones.map(({name,parent,a})=>{
    const translation=a.clone().sub(bones[parent]?.a??new V()).toArray()
    return g.nodes.push({name,translation})-1
@@ -249,6 +334,7 @@ export function autoRig(data:ArrayBuffer){
    else (g.nodes[joints[parent]].children??=[]).push(joints[i])
  })
  g.skins??=[]
+ const morphMeshes=new Map<number,{oldCount:number}>()
  for(const {prim,vertices,matrix,node} of parts){
    if(node.skin==null){
      const ibm=new Float32Array(bones.flatMap(({a})=>new Matrix4().makeTranslation(-a.x,-a.y,-a.z).multiply(matrix).toArray()))
@@ -283,7 +369,27 @@ export function autoRig(data:ArrayBuffer){
    }
    prim.attributes.JOINTS_0=append(w.indices,"VEC4",vertices.length)
    prim.attributes.WEIGHTS_0=append(w.weights,"VEC4",vertices.length)
+   const meshIndex=node.mesh,mesh=g.meshes[meshIndex]
+   let morph=morphMeshes.get(meshIndex)
+   if(!morph){
+     const oldCount=mesh.weights?.length??Math.max(0,...mesh.primitives.map((part:any)=>part.targets?.length??0))
+     const oldNames=Array.isArray(mesh.extras?.targetNames)?mesh.extras.targetNames.slice(0,oldCount):[]
+     while(oldNames.length<oldCount)oldNames.push(`Morph_${oldNames.length}`)
+     const names=[...oldNames,...BAKED_FACE_CHANNELS.map(channel=>oldNames.some((name:string)=>name.toLowerCase()===channel.toLowerCase())?`MF_Auto_${channel}`:channel)]
+     mesh.extras={...(mesh.extras??{}),targetNames:names}
+     mesh.weights=[...(mesh.weights??Array(oldCount).fill(0)),...BAKED_FACE_CHANNELS.map(()=>0)]
+     for(const other of g.nodes)if(other.mesh===meshIndex&&other.weights)other.weights=[...other.weights,...BAKED_FACE_CHANNELS.map(()=>0)]
+     morph={oldCount};morphMeshes.set(meshIndex,morph)
+   }
+   prim.targets??=[]
+   while(prim.targets.length<morph.oldCount)prim.targets.push({})
+   for(const channel of BAKED_FACE_CHANNELS){
+     const deltas=bakedFaceDeltas(vertices,w.indices,w.weights,bones,matrix,channel,rigHeight)
+     prim.targets.push({POSITION:sparseTarget(deltas)})
+   }
  }
+ const finalPadding=(4-size%4)%4
+ if(finalPadding){chunks.push(new Uint8Array(finalPadding));size+=finalPadding}
  g.buffers[0].byteLength=size
  const json=new TextEncoder().encode(JSON.stringify(g)),len=Math.ceil(json.length/4)*4
  const output=new Uint8Array(28+len+size)

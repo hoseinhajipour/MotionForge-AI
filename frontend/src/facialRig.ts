@@ -16,6 +16,7 @@ export type FaceChannel = typeof ARKIT_CHANNELS[number];
 export type FaceConfig = {
   shapes: Record<string,string>;
   bones: Record<string,string>;
+  boneOffsets: Record<string,{x:number;y:number;z:number}>;
   eyes: {left:string;right:string};
   gain: number;
   jawGain: number;
@@ -95,7 +96,7 @@ function boneChannel(name:string):string|undefined{
 }
 export function autoFaceConfig(bones:string[],shapes:string[],previous?:FaceConfig):FaceConfig{
   const result:FaceConfig={...(previous??{}),gain:previous?.gain??1,jawGain:previous?.jawGain??.36,smoothing:previous?.smoothing??.035,blinkRate:previous?.blinkRate??.22,mirror:previous?.mirror??false,
-    shapes:{...previous?.shapes},bones:{...previous?.bones},eyes:{left:previous?.eyes?.left??"",right:previous?.eyes?.right??""}};
+    shapes:{...previous?.shapes},bones:{...previous?.bones},boneOffsets:{...previous?.boneOffsets},eyes:{left:previous?.eyes?.left??"",right:previous?.eyes?.right??""}};
   for(const channel of ARKIT_CHANNELS){
     if(result.shapes[channel]&&!shapes.includes(result.shapes[channel]))delete result.shapes[channel];
     if(result.bones[channel]&&!bones.includes(result.bones[channel]))delete result.bones[channel];
@@ -103,7 +104,7 @@ export function autoFaceConfig(bones:string[],shapes:string[],previous?:FaceConf
       const exact=shapes.find(shape=>canonicalFace(shape)===channel);
       if(exact)result.shapes[channel]=exact;
     }
-    if(!result.bones[channel]){
+    if(!result.bones[channel]&&!result.shapes[channel]){
       const exact=bones.find(bone=>canonicalFace(bone)===channel);
       const semantic=bones.find(bone=>boneChannel(bone)===channel);
       const generated=bones.find(bone=>channel==="jawOpen"?/facejaw/i.test(bone):channel.startsWith("mouthSmile")?new RegExp("facemouth"+(channel.endsWith("Left")?"left":"right"),"i").test(bone):channel.startsWith("eyeBlink")?new RegExp("faceeyelid"+(channel.endsWith("Left")?"left":"right"),"i").test(bone):channel.startsWith("brow")?new RegExp("facebrow"+(channel.endsWith("Right")?"right":"left"),"i").test(bone):false);
@@ -115,6 +116,7 @@ export function autoFaceConfig(bones:string[],shapes:string[],previous?:FaceConf
     if(result.eyes[side]&&!bones.includes(result.eyes[side]))result.eyes[side]="";
     if(!result.eyes[side])result.eyes[side]=bones.find(n=>new RegExp("faceeye"+side+"|facial.*"+side+".*eye|facial"+(side==="left"?"l":"r")+".*eye|(?:^|[_.])"+side+"eye","i").test(n))??"";
   }
+  for(const name of Object.keys(result.boneOffsets))if(!bones.includes(name))delete result.boneOffsets[name];
   return result;
 }
 export function loadFaceConfig(id:string,bones:string[],shapes:string[]):FaceConfig{

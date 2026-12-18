@@ -34,6 +34,13 @@ export async function exportMotion(url:string, motion:Motion, format:"glb"|"fbx"
     if(obj instanceof THREE.Mesh&&obj.morphTargetDictionary)morphNames.push(...Object.keys(obj.morphTargetDictionary));
   });
   const faceConfig=faceProfile??autoFaceConfig(faceBones(boneNames),morphNames);
+  const faceHeight=new THREE.Box3().setFromObject(scene).getSize(new THREE.Vector3()).y;
+  scene.traverse(obj=>{
+    if(!(obj as THREE.Bone).isBone)return;
+    const bone=obj as THREE.Bone,offset=faceConfig.boneOffsets?.[bone.name];
+    if(offset)bone.position.add(new THREE.Vector3(offset.x,offset.y,offset.z).multiplyScalar(faceHeight));
+  });
+  scene.updateMatrixWorld(true);
   const channelMap=motion.face_channels.map(canonicalFace);
   const valuesAt=(frame:number)=>new Map(channelMap.flatMap((channel,k)=>channel?[[channel,motion.facial_weights[frame]?.[k]??0] as const]:[]));
   const euler = new THREE.Euler(), q = new THREE.Quaternion();

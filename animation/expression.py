@@ -1,4 +1,6 @@
 """Lightweight, deterministic expression controls in bind-relative XYZ space."""
+import re
+
 import numpy as np
 
 from rigging.canonical_skeleton import CANONICAL_JOINTS, FACE_CHANNELS
@@ -23,6 +25,66 @@ POSES = {
     "pain":            ( 17,  9,  6, 12,  8, 16, 3, 1.5),
     "sleepiness":      (  8, 20,  0,  9, -5, -2, 7, 0.3),
 }
+
+PROMPT_EMOTIONS = (
+    ("Extremely angry", ("extremely angry", "furious", "furiously", "enraged", "raging", "بسیار خشمگین")),
+    ("Evil laughter", ("evil laughter", "evil laugh", "maniacal laugh")),
+    ("Angry", ("angry", "angrily", "anger", "furious", "furiously", "enraged", "irate", "raging", "عصبانی", "خشمگین", "خشم")),
+    ("Laughing", ("laughing", "laugh", "laughter", "خندان", "قهقهه")),
+    ("Crying", ("crying", "cry", "weeping", "گریه", "گریان")),
+    ("Excitement", ("excited", "exciting", "excitement", "thrilled", "هیجان زده", "هیجان‌زده")),
+    ("Sleepiness", ("sleepy", "sleepiness", "drowsy", "tired", "خسته", "خواب آلود", "خواب‌آلود")),
+    ("Embarrassment", ("embarrassed", "embarrassment", "shy", "خجالت زده", "خجالت‌زده")),
+    ("Surprise", ("surprised", "surprise", "shocked", "amazed", "متعجب", "شگفت زده", "شگفت‌زده")),
+    ("Confusion", ("confused", "confusion", "puzzled", "گیج", "سردرگم")),
+    ("Disgust", ("disgusted", "disgust", "grossed out", "چندش", "منزجر")),
+    ("Suspicion", ("suspicious", "suspicion", "skeptical", "بدگمان", "مشکوک")),
+    ("Fear", ("fearful", "fear", "scared", "afraid", "ترسیده", "وحشت زده", "وحشت‌زده")),
+    ("Pain", ("painful", "pain", "hurt", "درد", "دردمند")),
+    ("Sad", ("sad", "sadness", "unhappy", "grief", "غمگین", "ناراحت")),
+    ("Happy", ("happy", "happiness", "joyful", "joy", "smiling", "خوشحال", "شاد")),
+)
+
+
+def resolve_prompt_emotion(prompt, emotion="Neutral"):
+    """Use a prompt's first explicit mood when the emotion control is neutral/automatic."""
+    requested = str(emotion).strip()
+    if requested.casefold() not in {"", "neutral", "auto", "automatic"}:
+        return requested
+
+    text = str(prompt).casefold()
+    for label, terms in PROMPT_EMOTIONS:
+        for term in terms:
+            term = term.casefold()
+            if any("\u0600" <= char <= "\u06ff" for char in term):
+                matched = term in text
+            else:
+                match = re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text)
+                if match:
+                    before = text[max(0, match.start() - 18):match.start()]
+                    matched = not re.search(r"\b(?:not|never|without|don't|do not|isn't)\s+(?:very\s+)?$", before)
+                else:
+                    matched = False
+            if matched:
+                return label
+    return "Neutral"
+
+
+def express_hands(motion, emotion, intensity):
+    """Close the fingers into fists for angry poses when hand animation is enabled."""
+    if emotion.strip().casefold() not in {"angry", "extremely angry"} or intensity <= 0:
+        return
+    body = motion["body_rotations"]
+    amount = np.deg2rad(34.0) * float(intensity)
+    for side in ("left", "right"):
+        for finger in ("thumb", "index", "middle", "ring", "pinky"):
+            for joint in (1, 2, 3):
+                body[:, INDEX[f"{side}_{finger}_{joint}"], 0] = np.maximum(
+                    body[:, INDEX[f"{side}_{finger}_{joint}"], 0], amount
+                )
+    motion["body_mask"] = np.any(body != 0, axis=2).astype(np.uint8)
+
+
 # Deviation gain, secondary sway in degrees, facial gain.
 STYLES = {
     "realistic": (0., 0., 1.), "stylized": (.16, 2., 1.1),
@@ -93,8 +155,8 @@ def express_body(motion, emotion, intensity, style, fps, timeline=None, loop=Fal
 
 # Entries without a side apply to both matching channels.
 FACE = {
-    "angry": dict(browDown=.72, mouthPress=.45, jawOpen=.18),
-    "extremely angry": dict(browDown=.95, eyeSquint=.5, jawOpen=.65),
+    "angry": dict(browDown=.84, eyeSquint=.48, mouthClose=.52, jawOpen=.08),
+    "extremely angry": dict(browDown=.95, eyeSquint=.72, mouthClose=.65, jawOpen=.35),
     "happy": dict(mouthSmile=.8, cheekSquint=.38, jawOpen=.12),
     "laughing": dict(mouthSmile=.9, cheekSquint=.6, jawOpen=.7),
     "evil laughter": dict(mouthSmile=.85, browDown=.6, jawOpen=.6),
@@ -113,9 +175,7 @@ FACE = {
 
 
 def facial_expression(face, phase, text, emotion, intensity, style):
-    emotion = emotion.strip().lower()
-    if emotion=="neutral":
-        emotion = "angry" if "angry" in text else "laughing" if "laugh" in text else emotion
+    emotion = resolve_prompt_emotion(text, emotion).strip().lower()
     envelope = np.minimum(1, np.minimum(phase, 1-phase)*6)
     weight = intensity*STYLES.get(style.lower(),STYLES["realistic"])[2]
     blink = (np.abs(np.sin(2*np.pi*phase*1.2))<.08).astype(np.float32)

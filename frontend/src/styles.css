@@ -181,6 +181,9 @@ footer .success{color:var(--teal)}
 .training-start{margin-top:6px}
 .training-file{font-size:12px;color:var(--mute)}
 .training-file::file-selector-button{background:#364152;color:#fff;border:0;border-radius:5px;padding:6px 9px;margin-right:8px;cursor:pointer}
+.training-folder-import{display:grid;gap:10px;padding:13px;border:1px solid #303743;border-radius:10px;background:#171d25}
+.training-folder-preview{display:grid;gap:4px;max-height:116px;overflow:auto;padding:8px 10px;border-radius:7px;background:#11151b}
+.training-folder-preview small{color:#aeb9c8;font-size:11px}
 .training-page progress{width:100%;accent-color:var(--teal)}
 .clip-row{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) 75px 58px 70px;gap:10px;padding:11px 0;color:#ced7e1}
 .clip-row>div{min-width:0}
@@ -306,6 +309,13 @@ nav a{font-size:12px;padding:0 8px}
 .face-eyes>b{font-size:11px}
 .face-eyes label{display:flex;align-items:center;gap:5px;font-size:10px;color:#aab8c6;flex:1;min-width:120px}
 .face-eyes select,.face-map-row select,.face-dialogue-options select,.face-dialogue-options input{width:100%;min-width:0;background:#10141a;border:1px solid #343d49;border-radius:6px;padding:5px;color:#e9f1f8;font-size:10px}
+.face-bone-position{display:grid;grid-template-columns:1fr;gap:7px;padding:9px;border:1px solid var(--line);border-radius:9px;background:#131820}
+.face-bone-position>label{display:flex;flex-direction:column;gap:5px;color:#aab8c6;font-size:10px}
+.face-bone-position select{width:100%;min-width:0;background:#10141a;border:1px solid #343d49;border-radius:6px;padding:5px;color:#e9f1f8;font-size:10px}
+.face-bone-axis span{display:flex;justify-content:space-between}
+.face-bone-axis b{color:#7ee9d0;font-weight:600}
+.face-bone-axis input{width:100%;accent-color:#56dfbf}
+.face-bone-position small{font-size:10px;color:#a7b3c2;line-height:1.45}
 .face-channel-head{justify-content:space-between;font-size:11px}
 .face-channel-head button{border:0;background:transparent;color:#81e7d0;font-size:10px}
 .face-search{background:#10141a;border:1px solid #35404b;border-radius:6px;padding:7px}

@@ -19,6 +19,12 @@ POSE_LANDMARKER_MODEL = Path(
         str(DATA_DIR / "models" / "pose_landmarker_full.task"),
     )
 ).resolve()
+FACE_LANDMARKER_MODEL = Path(
+    os.getenv(
+        "MOTIONFORGE_FACE_MODEL",
+        str(DATA_DIR / "models" / "face_landmarker.task"),
+    )
+).resolve()
 MAX_MOCAP_VIDEO_BYTES = int(os.getenv("MOTIONFORGE_MAX_MOCAP_BYTES", str(500 * 1024 * 1024)))
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
